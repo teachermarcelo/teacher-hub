@@ -1,0 +1,6 @@
+{
+  "name": "Teacher Hub Pro",
+  "description": "Plataforma SaaS completa para gestão de professores, alunos, turmas, materiais, correções com anotações, avaliações, links e progresso pedagógico.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
