@@ -24,7 +24,7 @@ import { provisionEmailPasswordAccount, sendAccountPasswordReset } from '../../l
 import { createStudent, logAudit, sendMessage, updateClassRoom, updateStudent } from '../../services/firestoreService';
 import { CEFRLevel, EnglishSkills, StudentRecord } from '../../types/lms';
 import { AvatarBadge } from '../../components/AvatarBadge';
-import { exportToCsv, formatDateBR } from '../../utils/security';
+import { buildWhatsAppUrl, exportToCsv, formatDateBR } from '../../utils/security';
 
 interface Props {
   initialStudentId?: string | null;
@@ -85,6 +85,7 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
   const [accessEmail, setAccessEmail] = useState('');
   const [accessPassword, setAccessPassword] = useState('');
   const [provisioningAccess, setProvisioningAccess] = useState(false);
+  const [createdAccessResult, setCreatedAccessResult] = useState<{ email: string; password: string } | null>(null);
 
   const generateStrongPassword = () => {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789@#';
@@ -95,6 +96,20 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
       pass += chars[arr[i] % chars.length];
     }
     return pass;
+  };
+
+  const generateStudentEmail = (name: string) => {
+    const base = (name || 'aluno')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '.')
+      .replace(/^\.+|\.+$/g, '')
+      .slice(0, 24) || 'aluno';
+    const arr = new Uint32Array(1);
+    crypto.getRandomValues(arr);
+    const suffix = String(100 + (arr[0] % 900));
+    return `${base}.${suffix}@aluno.teacherhub.pro`;
   };
 
   const [form, setForm] = useState({
@@ -210,6 +225,7 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
     setAccessModalStudent(st);
     setAccessEmail(st.email);
     setAccessPassword(generateStrongPassword());
+    setCreatedAccessResult(null);
   };
 
   const handleProvisionAccess = async (e: React.FormEvent) => {
@@ -219,19 +235,24 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
     const role = isSuperAdmin ? 'admin' : 'teacher';
     try {
       const cleanEmail = accessEmail.trim().toLowerCase();
-      if (cleanEmail !== accessModalStudent.email.toLowerCase()) {
-        await updateStudent(accessModalStudent.id, { email: cleanEmail }, role);
-        await syncStudentToClasses(accessModalStudent.id, cleanEmail, accessModalStudent.classIds || []);
-      }
       const res = await provisionEmailPasswordAccount(cleanEmail, accessPassword, accessModalStudent.fullName);
       if (res.ok) {
-        await updateStudent(accessModalStudent.id, { hasLoginAccount: true }, role);
+        if (cleanEmail !== accessModalStudent.email.toLowerCase()) {
+          await updateStudent(accessModalStudent.id, { email: cleanEmail, hasLoginAccount: true }, role);
+          await syncStudentToClasses(accessModalStudent.id, cleanEmail, accessModalStudent.classIds || []);
+        } else {
+          await updateStudent(accessModalStudent.id, { hasLoginAccount: true }, role);
+        }
         await logAudit('CREATE_STUDENT_LOGIN', 'student', `Criou acesso com senha para ${cleanEmail}`, accessModalStudent.id, role);
+        setCreatedAccessResult({ email: cleanEmail, password: accessPassword });
         notify('success', 'Acesso do aluno criado!', res.message);
-        setAccessModalStudent(null);
       } else if (res.code === 'auth/email-already-in-use') {
         await updateStudent(accessModalStudent.id, { hasLoginAccount: true }, role);
-        notify('info', 'E-mail já cadastrado', res.message);
+        notify(
+          'info',
+          'E-mail já possui senha cadastrada',
+          'Clique em "Gerar e-mail" para criar um novo login exclusivo agora, ou envie redefinição de senha.'
+        );
       } else {
         notify('error', 'Atenção ao criar acesso', res.message);
       }
@@ -242,15 +263,17 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
 
   const syncStudentToClasses = async (studentId: string, studentEmail: string, targetClassIds: string[]) => {
     const role = isSuperAdmin ? 'admin' : 'teacher';
+    const normEmail = studentEmail.trim().toLowerCase();
     for (const cls of activeClasses) {
       const shouldContain = targetClassIds.includes(cls.id);
       const currentlyContains = (cls.studentIds || []).includes(studentId);
-      if (shouldContain && !currentlyContains) {
+      const hasEmail = (cls.studentEmails || []).map((e) => e.toLowerCase()).includes(normEmail);
+      if (shouldContain && (!currentlyContains || !hasEmail)) {
         await updateClassRoom(
           cls.id,
           {
             studentIds: Array.from(new Set([...(cls.studentIds || []), studentId])),
-            studentEmails: Array.from(new Set([...(cls.studentEmails || []), studentEmail.toLowerCase()])),
+            studentEmails: Array.from(new Set([...(cls.studentEmails || []), normEmail])),
           },
           role
         );
@@ -259,7 +282,7 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
           cls.id,
           {
             studentIds: (cls.studentIds || []).filter((id) => id !== studentId),
-            studentEmails: (cls.studentEmails || []).filter((e) => e !== studentEmail.toLowerCase()),
+            studentEmails: (cls.studentEmails || []).filter((e) => e.toLowerCase() !== normEmail),
           },
           role
         );
@@ -1074,15 +1097,27 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
                   />
                 </div>
                 <div>
-                  <label className="text-xs font-semibold block mb-1">E-mail de acesso (qualquer e-mail) *</label>
-                  <input
-                    required
-                    type="email"
-                    value={form.email}
-                    onChange={(e) => setForm({ ...form, email: e.target.value })}
-                    placeholder="aluno@qualquerdominio.com"
-                    className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
-                  />
+                  <label className="text-xs font-semibold block mb-1">
+                    E-mail de acesso (não precisa ser real) *
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      required
+                      type="email"
+                      value={form.email}
+                      onChange={(e) => setForm({ ...form, email: e.target.value })}
+                      placeholder="aluno@aluno.teacherhub.pro"
+                      className="flex-1 min-w-0 px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, email: generateStudentEmail(form.fullName) })}
+                      className="px-2.5 py-2 rounded-xl border border-violet-500/40 bg-violet-500/10 hover:bg-violet-500/20 text-violet-600 dark:text-violet-300 text-xs font-semibold whitespace-nowrap"
+                      title="Gerar e-mail de aluno automaticamente"
+                    >
+                      Gerar e-mail
+                    </button>
+                  </div>
                 </div>
                 <div className="sm:col-span-2 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
@@ -1356,91 +1391,189 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
               <h2 className="font-display text-lg font-bold flex items-center gap-2">
                 <KeyRound className="w-5 h-5 text-emerald-500" /> Acesso do Aluno
               </h2>
-              <button onClick={() => setAccessModalStudent(null)} className="text-slate-400 hover:text-white">
+              <button
+                onClick={() => {
+                  setAccessModalStudent(null);
+                  setCreatedAccessResult(null);
+                }}
+                className="text-slate-400 hover:text-white"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Crie login com <strong>qualquer e-mail</strong> e senha para <strong>{accessModalStudent.fullName}</strong> acessar o Portal do Aluno com isolamento total dos dados.
-            </p>
-            <form onSubmit={handleProvisionAccess} className="space-y-3.5">
-              <div>
-                <label className="text-xs font-semibold block mb-1">E-mail de login do aluno *</label>
-                <input
-                  required
-                  type="email"
-                  value={accessEmail}
-                  onChange={(e) => setAccessEmail(e.target.value)}
-                  placeholder="qualquer@email.com"
-                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
-                />
-              </div>
-              <div>
-                <label className="text-xs font-semibold block mb-1">Senha de acesso (mínimo 6 caracteres) *</label>
-                <div className="flex gap-2">
-                  <input
-                    required
-                    minLength={6}
-                    type="text"
-                    value={accessPassword}
-                    onChange={(e) => setAccessPassword(e.target.value)}
-                    className="flex-1 px-3 py-2 text-sm font-mono rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
-                  />
+
+            {createdAccessResult ? (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 space-y-2">
+                  <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-300 font-bold text-sm">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" /> Acesso ativo e pronto para uso!
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    Envie os dados abaixo para <strong>{accessModalStudent.fullName}</strong> entrar agora no Portal do Aluno:
+                  </p>
+                  <div className="rounded-lg bg-white dark:bg-[#0F142B] border border-emerald-500/30 p-3 text-xs space-y-1 font-mono">
+                    <div>
+                      <span className="text-slate-400 font-sans">E-mail: </span>
+                      <strong className="select-all">{createdAccessResult.email}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 font-sans">Senha: </span>
+                      <strong className="select-all">{createdAccessResult.password}</strong>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setAccessPassword(generateStrongPassword())}
-                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
-                    title="Gerar senha segura"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(
+                        `Acesso ao Portal do Aluno — Teacher Hub Pro\nSite: ${window.location.origin}\nE-mail: ${createdAccessResult.email}\nSenha: ${createdAccessResult.password}`
+                      );
+                      notify('success', 'Credenciais copiadas!', 'Cole e envie para o aluno.');
+                    }}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold"
                   >
-                    <RefreshCw className="w-4 h-4" />
+                    <Copy className="w-3.5 h-3.5" /> Copiar acesso
+                  </button>
+                  <a
+                    href={buildWhatsAppUrl(
+                      accessModalStudent.whatsapp || accessModalStudent.phone,
+                      `Olá, ${accessModalStudent.fullName}! Seu acesso ao Teacher Hub Pro está pronto:\n\nSite: ${window.location.origin}\nE-mail: ${createdAccessResult.email}\nSenha: ${createdAccessResult.password}`
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                  >
+                    <Send className="w-3.5 h-3.5" /> Enviar WhatsApp
+                  </a>
+                </div>
+
+                <div className="flex justify-end pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccessModalStudent(null);
+                      setCreatedAccessResult(null);
+                    }}
+                    className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                  >
+                    Concluir
                   </button>
                 </div>
               </div>
+            ) : (
+              <>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Crie login para <strong>{accessModalStudent.fullName}</strong>. <strong>Não precisa ser um e-mail real</strong> — você pode digitar qualquer e-mail ou clicar em <strong>Gerar e-mail</strong> para criar um acesso exclusivo na hora.
+                </p>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(
-                      `Acesso ao Portal do Aluno — Teacher Hub Pro\nE-mail: ${accessEmail}\nSenha: ${accessPassword}`
-                    );
-                    notify('info', 'Dados copiados!', 'Cole e envie para o aluno.');
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
-                >
-                  <Copy className="w-3.5 h-3.5" /> Copiar credenciais
-                </button>
-                {accessModalStudent.hasLoginAccount && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const r = await sendAccountPasswordReset(accessEmail);
-                      notify(r.ok ? 'success' : 'error', r.message);
-                    }}
-                    className="text-xs font-semibold text-violet-500 hover:underline"
-                  >
-                    Enviar redefinição por e-mail
-                  </button>
-                )}
-              </div>
+                {accessModalStudent.hasLoginAccount &&
+                  accessEmail.trim().toLowerCase() === accessModalStudent.email.toLowerCase() && (
+                    <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 space-y-1">
+                      <p className="font-bold">Este e-mail já tem uma conta criada.</p>
+                      <p>
+                        A senha gerada abaixo só vale ao criar um <strong>novo e-mail</strong>. Se o aluno não lembra a senha antiga, clique em <strong>Gerar e-mail</strong> abaixo e depois em <strong>Criar Acesso Agora</strong> para gerar um login novo imediatamente.
+                      </p>
+                    </div>
+                  )}
 
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setAccessModalStudent(null)}
-                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={provisioningAccess}
-                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
-                >
-                  {provisioningAccess ? 'Criando acesso...' : 'Criar Acesso Agora'}
-                </button>
-              </div>
-            </form>
+                <form onSubmit={handleProvisionAccess} className="space-y-3.5">
+                  <div>
+                    <label className="text-xs font-semibold block mb-1">E-mail de login do aluno *</label>
+                    <div className="flex gap-2">
+                      <input
+                        required
+                        type="email"
+                        value={accessEmail}
+                        onChange={(e) => setAccessEmail(e.target.value)}
+                        placeholder="nome@aluno.teacherhub.pro"
+                        className="flex-1 min-w-0 px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAccessEmail(generateStudentEmail(accessModalStudent.fullName));
+                          setAccessPassword(generateStrongPassword());
+                        }}
+                        className="px-3 py-2 rounded-xl border border-violet-500/40 bg-violet-500/10 hover:bg-violet-500/20 text-violet-600 dark:text-violet-300 text-xs font-semibold whitespace-nowrap"
+                        title="Gerar e-mail exclusivo de aluno (não precisa ser real)"
+                      >
+                        Gerar e-mail
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold block mb-1">Senha de acesso (mínimo 6 caracteres) *</label>
+                    <div className="flex gap-2">
+                      <input
+                        required
+                        minLength={6}
+                        type="text"
+                        value={accessPassword}
+                        onChange={(e) => setAccessPassword(e.target.value)}
+                        className="flex-1 px-3 py-2 text-sm font-mono rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setAccessPassword(generateStrongPassword())}
+                        className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                        title="Gerar senha segura"
+                      >
+                        <RefreshCw className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(
+                          `Acesso ao Portal do Aluno — Teacher Hub Pro\nE-mail: ${accessEmail}\nSenha: ${accessPassword}`
+                        );
+                        notify('info', 'Dados copiados!', 'Lembre-se de clicar em "Criar Acesso Agora" para ativar esta senha.');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                    >
+                      <Copy className="w-3.5 h-3.5" /> Copiar credenciais
+                    </button>
+                    {accessModalStudent.hasLoginAccount && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const r = await sendAccountPasswordReset(accessEmail);
+                          notify(r.ok ? 'success' : 'error', r.message);
+                        }}
+                        className="text-xs font-semibold text-violet-500 hover:underline"
+                      >
+                        Enviar redefinição (e-mail real)
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccessModalStudent(null);
+                        setCreatedAccessResult(null);
+                      }}
+                      className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={provisioningAccess}
+                      className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+                    >
+                      {provisioningAccess ? 'Criando acesso...' : 'Criar Acesso Agora'}
+                    </button>
+                  </div>
+                </form>
+              </>
+            )}
           </div>
         </div>
       )}
