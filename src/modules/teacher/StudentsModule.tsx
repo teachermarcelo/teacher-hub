@@ -21,7 +21,14 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useData } from '../../contexts/DataContext';
 import { useToast } from '../../contexts/ToastContext';
 import { provisionEmailPasswordAccount, sendAccountPasswordReset } from '../../lib/firebase';
-import { createStudent, logAudit, sendMessage, updateClassRoom, updateStudent } from '../../services/firestoreService';
+import {
+  createStudent,
+  logAudit,
+  propagateStudentEmailAcrossResources,
+  sendMessage,
+  updateClassRoom,
+  updateStudent,
+} from '../../services/firestoreService';
 import { CEFRLevel, EnglishSkills, StudentRecord } from '../../types/lms';
 import { AvatarBadge } from '../../components/AvatarBadge';
 import { buildWhatsAppUrl, exportToCsv, formatDateBR } from '../../utils/security';
@@ -60,7 +67,7 @@ type StudentTab =
 
 export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearInitial, globalSearch = '' }) => {
   const { firebaseUser, profile, isSuperAdmin } = useAuth();
-  const { students, classes, lessons, materials, activities, submissions, messages } = useData();
+  const { students, classes, lessons, materials, folders, activities, submissions, links, messages } = useData();
   const { notify, confirmAction } = useToast();
 
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(initialStudentId || null);
@@ -237,12 +244,20 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
       const cleanEmail = accessEmail.trim().toLowerCase();
       const res = await provisionEmailPasswordAccount(cleanEmail, accessPassword, accessModalStudent.fullName);
       if (res.ok) {
-        if (cleanEmail !== accessModalStudent.email.toLowerCase()) {
+        const oldEmail = accessModalStudent.email.toLowerCase();
+        if (cleanEmail !== oldEmail) {
           await updateStudent(accessModalStudent.id, { email: cleanEmail, hasLoginAccount: true }, role);
-          await syncStudentToClasses(accessModalStudent.id, cleanEmail, accessModalStudent.classIds || []);
         } else {
           await updateStudent(accessModalStudent.id, { hasLoginAccount: true }, role);
         }
+        await propagateStudentEmailAcrossResources(
+          accessModalStudent.id,
+          oldEmail,
+          cleanEmail,
+          accessModalStudent.classIds || [],
+          { classes, materials, links, folders, lessons, activities },
+          role
+        );
         await logAudit('CREATE_STUDENT_LOGIN', 'student', `Criou acesso com senha para ${cleanEmail}`, accessModalStudent.id, role);
         setCreatedAccessResult({ email: cleanEmail, password: accessPassword });
         notify('success', 'Acesso do aluno criado!', res.message);
@@ -326,6 +341,14 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
           role
         );
         await syncStudentToClasses(editingStudent.id, form.email, form.classIds);
+        await propagateStudentEmailAcrossResources(
+          editingStudent.id,
+          editingStudent.email,
+          form.email,
+          form.classIds,
+          { classes, materials, links, folders, lessons, activities },
+          role
+        );
         notify('success', 'Aluno atualizado', provisionedOk ? `${form.fullName} salvo e acesso com senha criado.` : `${form.fullName} salvo com sucesso.`);
       } else {
         const newId = await createStudent(
@@ -334,6 +357,14 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
           role
         );
         await syncStudentToClasses(newId, form.email, form.classIds);
+        await propagateStudentEmailAcrossResources(
+          newId,
+          '',
+          form.email,
+          form.classIds,
+          { classes, materials, links, folders, lessons, activities },
+          role
+        );
         notify(
           'success',
           'Aluno cadastrado',

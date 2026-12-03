@@ -10,6 +10,7 @@ import {
   FolderOpen,
   Link2,
   Plus,
+  RefreshCw,
   Repeat,
   Search,
   Trash2,
@@ -32,6 +33,7 @@ import {
   createRecurringLessons,
   createResourceLink,
   dispatchMaterialAssignment,
+  syncClassResourcesToStudents,
   updateActivity,
   updateClassRoom,
   updateLesson,
@@ -81,7 +83,7 @@ const FILE_TYPES = ['PDF', 'DOCX', 'DOC', 'PPTX', 'PPT', 'XLSX', 'XLS', 'JPG', '
 
 export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial }) => {
   const { firebaseUser, profile, isSuperAdmin } = useAuth();
-  const { classes, students, lessons, materials, activities, links } = useData();
+  const { classes, students, lessons, materials, folders, activities, links } = useData();
   const { notify, confirmAction } = useToast();
   const role = isSuperAdmin ? 'admin' : 'teacher';
 
@@ -92,6 +94,7 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<ClassRoom | null>(null);
   const [addStudentId, setAddStudentId] = useState('');
+  const [syncingClass, setSyncingClass] = useState(false);
 
   // Assign existing resource selectors inside class hub
   const [assignMatId, setAssignMatId] = useState('');
@@ -214,6 +217,40 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
     setModalOpen(true);
   };
 
+  const resolveClassEmails = (cls: ClassRoom, extraEmails: string[] = []) => {
+    const enrolledEmails = activeStudents
+      .filter((s) => (cls.studentIds || []).includes(s.id))
+      .map((s) => s.studentEmail || s.email);
+    return Array.from(
+      new Set([...enrolledEmails, ...(cls.studentEmails || []), ...extraEmails].map((e) => e.trim().toLowerCase()).filter(Boolean))
+    );
+  };
+
+  const handleSyncClassPortalAccess = async (cls: ClassRoom) => {
+    setSyncingClass(true);
+    try {
+      const freshEmails = resolveClassEmails(cls);
+      await updateClassRoom(cls.id, { studentEmails: freshEmails }, role);
+      const count = await syncClassResourcesToStudents(
+        cls.id,
+        freshEmails,
+        { materials, links, folders, lessons, activities },
+        role
+      );
+      notify(
+        'success',
+        'Acesso dos alunos sincronizado!',
+        count > 0
+          ? `${count} recurso(s) (materiais, links, aulas/atividades) liberados no Portal do Aluno.`
+          : 'Todos os recursos da turma já estão visíveis para os alunos matriculados.'
+      );
+    } catch {
+      notify('error', 'Não foi possível sincronizar os acessos agora');
+    } finally {
+      setSyncingClass(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!firebaseUser || !form.name.trim()) return;
@@ -223,6 +260,12 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
     try {
       if (editing) {
         await updateClassRoom(editing.id, { ...form, studentEmails }, role);
+        await syncClassResourcesToStudents(
+          editing.id,
+          studentEmails,
+          { materials, links, folders, lessons, activities },
+          role
+        );
         notify('success', 'Turma atualizada', form.name);
       } else {
         await createClassRoom(firebaseUser.uid, { ...form, studentEmails, status: 'active' }, role);
@@ -261,11 +304,21 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
     const stu = activeStudents.find((s) => s.id === addStudentId);
     if (!stu) return;
     const nextIds = Array.from(new Set([...(cls.studentIds || []), stu.id]));
-    const nextEmails = Array.from(new Set([...(cls.studentEmails || []), stu.studentEmail]));
+    const nextEmails = resolveClassEmails(cls, [stu.studentEmail || stu.email]);
     await updateClassRoom(cls.id, { studentIds: nextIds, studentEmails: nextEmails }, role);
     await updateStudent(stu.id, { classIds: Array.from(new Set([...(stu.classIds || []), cls.id])) }, role);
+    await syncClassResourcesToStudents(
+      cls.id,
+      nextEmails,
+      { materials, links, folders, lessons, activities },
+      role
+    );
     setAddStudentId('');
-    notify('success', 'Aluno adicionado à turma', `${stu.fullName} agora participa de ${cls.name}.`);
+    notify(
+      'success',
+      'Aluno adicionado à turma',
+      `${stu.fullName} agora participa de ${cls.name} e já pode ver os materiais e links da turma.`
+    );
   };
 
   const handleRemoveStudentFromClass = async (cls: ClassRoom, stuId: string, stuEmail: string) => {
@@ -296,7 +349,7 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
         material: mat,
         targetType: 'class',
         targetName: `Turma ${cls.name}`,
-        studentEmails: cls.studentEmails || [],
+        studentEmails: resolveClassEmails(cls),
         classIdsToAppend: [cls.id],
         studentIdsToAppend: cls.studentIds || [],
       },
@@ -311,6 +364,7 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
     setUploadingToClass(true);
     let count = 0;
     try {
+      const freshEmails = resolveClassEmails(cls);
       for (const file of Array.from(files)) {
         const ext = (file.name.split('.').pop() || 'PDF').toUpperCase();
         const normalizedExt = ext === 'JPEG' ? 'JPG' : ext;
@@ -336,7 +390,7 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
             accessLevel: 'class',
             assignedClassIds: [cls.id],
             assignedStudentIds: cls.studentIds || [],
-            studentEmails: cls.studentEmails || [],
+            studentEmails: freshEmails,
             status: 'active',
           },
           role
@@ -363,7 +417,7 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
     const lnk = activeLinks.find((l) => l.id === assignLinkId);
     if (!lnk) return;
     const nextClassIds = Array.from(new Set([...(lnk.assignedClassIds || (lnk.classId ? [lnk.classId] : [])), cls.id]));
-    const nextEmails = Array.from(new Set([...(lnk.studentEmails || []), ...(cls.studentEmails || [])]));
+    const nextEmails = Array.from(new Set([...(lnk.studentEmails || []), ...resolveClassEmails(cls)]));
     await updateResourceLink(
       lnk.id,
       {
@@ -386,6 +440,7 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
       notify('error', 'Preencha título e URL de pelo menos um link');
       return;
     }
+    const freshEmails = resolveClassEmails(cls);
     let saved = 0;
     for (const row of validRows) {
       const safe = sanitizeUrl(row.url);
@@ -407,7 +462,7 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
           className: cls.name,
           assignedClassIds: [cls.id],
           targetLabel: `Turma ${cls.name}`,
-          studentEmails: cls.studentEmails || [],
+          studentEmails: freshEmails,
           orderIndex: activeLinks.length + saved,
           status: 'active',
         },
@@ -655,7 +710,16 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => handleSyncClassPortalAccess(selectedClass)}
+              disabled={syncingClass}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+              title="Liberar todos os materiais, links, aulas e atividades desta turma no Portal do Aluno"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingClass ? 'animate-spin' : ''}`} />
+              {syncingClass ? 'Sincronizando...' : 'Sincronizar p/ Alunos'}
+            </button>
             <button
               onClick={() => openEdit(selectedClass)}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"

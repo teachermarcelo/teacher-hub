@@ -2171,3 +2171,193 @@ export async function initializeStarterWorkspace(teacherId: string, teacherName:
     handleFirestoreError(error, OperationType.WRITE, 'batch/initWorkspace');
   }
 }
+
+// ==================== STUDENT ACCESS SYNC HELPERS ====================
+export interface SyncableResourceCollections {
+  classes?: ClassRoom[];
+  materials?: MaterialRecord[];
+  links?: ResourceLink[];
+  folders?: MaterialFolderRecord[];
+  lessons?: LessonRecord[];
+  activities?: ActivityRecord[];
+}
+
+export async function syncClassResourcesToStudents(
+  classId: string,
+  studentEmails: string[],
+  collections: SyncableResourceCollections,
+  role: UserRole = 'teacher'
+): Promise<number> {
+  const normEmails = Array.from(new Set(studentEmails.map(normalizeEmail).filter(Boolean))).slice(0, 80);
+  if (!classId || normEmails.length === 0) return 0;
+
+  let updatedCount = 0;
+
+  for (const m of collections.materials || []) {
+    if (m.deleted) continue;
+    if (!(m.assignedClassIds || []).includes(classId)) continue;
+    const existing = (m.studentEmails || []).map(normalizeEmail);
+    const missing = normEmails.filter((em) => !existing.includes(em));
+    if (missing.length > 0) {
+      await updateMaterial(m.id, { studentEmails: Array.from(new Set([...existing, ...normEmails])).slice(0, 80) }, role);
+      updatedCount++;
+    }
+  }
+
+  for (const lnk of collections.links || []) {
+    if (lnk.deleted) continue;
+    const inClass = lnk.classId === classId || (lnk.assignedClassIds || []).includes(classId);
+    if (!inClass) continue;
+    const existing = (lnk.studentEmails || []).map(normalizeEmail);
+    const missing = normEmails.filter((em) => !existing.includes(em));
+    if (missing.length > 0) {
+      await updateResourceLink(lnk.id, { studentEmails: Array.from(new Set([...existing, ...normEmails])).slice(0, 80) }, role);
+      updatedCount++;
+    }
+  }
+
+  for (const f of collections.folders || []) {
+    if (f.deleted) continue;
+    if (!(f.sharedClassIds || []).includes(classId)) continue;
+    const existing = (f.sharedStudentEmails || []).map(normalizeEmail);
+    const missing = normEmails.filter((em) => !existing.includes(em));
+    if (missing.length > 0) {
+      await updateMaterialFolder(
+        f.id,
+        { sharedStudentEmails: Array.from(new Set([...existing, ...normEmails])).slice(0, 80) },
+        role
+      );
+      updatedCount++;
+    }
+  }
+
+  for (const les of collections.lessons || []) {
+    if (les.deleted) continue;
+    if (les.classId !== classId) continue;
+    const existing = (les.studentEmails || []).map(normalizeEmail);
+    const missing = normEmails.filter((em) => !existing.includes(em));
+    if (missing.length > 0) {
+      await updateLesson(les.id, { studentEmails: Array.from(new Set([...existing, ...normEmails])).slice(0, 80) }, role);
+      updatedCount++;
+    }
+  }
+
+  for (const act of collections.activities || []) {
+    if (act.deleted) continue;
+    if (act.classId !== classId) continue;
+    const existing = (act.studentEmails || []).map(normalizeEmail);
+    const missing = normEmails.filter((em) => !existing.includes(em));
+    if (missing.length > 0) {
+      await updateActivity(act.id, { studentEmails: Array.from(new Set([...existing, ...normEmails])).slice(0, 80) }, role);
+      updatedCount++;
+    }
+  }
+
+  return updatedCount;
+}
+
+export async function propagateStudentEmailAcrossResources(
+  studentId: string,
+  oldEmail: string,
+  newEmail: string,
+  classIds: string[],
+  collections: SyncableResourceCollections,
+  role: UserRole = 'teacher'
+): Promise<number> {
+  const normOld = normalizeEmail(oldEmail || '');
+  const normNew = normalizeEmail(newEmail || '');
+  if (!normNew) return 0;
+
+  let updatedCount = 0;
+
+  const enrolledClassIds = new Set<string>(classIds || []);
+  for (const cls of collections.classes || []) {
+    if (cls.deleted) continue;
+    const clsEmails = (cls.studentEmails || []).map(normalizeEmail);
+    const isMember =
+      enrolledClassIds.has(cls.id) ||
+      (cls.studentIds || []).includes(studentId) ||
+      (normOld && clsEmails.includes(normOld));
+    if (isMember) {
+      enrolledClassIds.add(cls.id);
+      if (!clsEmails.includes(normNew)) {
+        const nextEmails = Array.from(new Set([...clsEmails.filter((e) => e !== normOld), normNew])).slice(0, 80);
+        const nextIds = Array.from(new Set([...(cls.studentIds || []), studentId])).slice(0, 80);
+        await updateClassRoom(cls.id, { studentIds: nextIds, studentEmails: nextEmails }, role);
+        updatedCount++;
+      }
+    }
+  }
+
+  for (const m of collections.materials || []) {
+    if (m.deleted) continue;
+    const emails = (m.studentEmails || []).map(normalizeEmail);
+    const belongs =
+      (m.assignedStudentIds || []).includes(studentId) ||
+      (normOld && emails.includes(normOld)) ||
+      (m.assignedClassIds || []).some((cid) => enrolledClassIds.has(cid));
+    if (belongs && !emails.includes(normNew)) {
+      const next = Array.from(new Set([...emails.filter((e) => e !== normOld), normNew])).slice(0, 80);
+      await updateMaterial(m.id, { studentEmails: next }, role);
+      updatedCount++;
+    }
+  }
+
+  for (const lnk of collections.links || []) {
+    if (lnk.deleted) continue;
+    const emails = (lnk.studentEmails || []).map(normalizeEmail);
+    const belongs =
+      (normOld && emails.includes(normOld)) ||
+      (lnk.classId && enrolledClassIds.has(lnk.classId)) ||
+      (lnk.assignedClassIds || []).some((cid) => enrolledClassIds.has(cid));
+    if (belongs && !emails.includes(normNew)) {
+      const next = Array.from(new Set([...emails.filter((e) => e !== normOld), normNew])).slice(0, 80);
+      await updateResourceLink(lnk.id, { studentEmails: next }, role);
+      updatedCount++;
+    }
+  }
+
+  for (const f of collections.folders || []) {
+    if (f.deleted) continue;
+    const emails = (f.sharedStudentEmails || []).map(normalizeEmail);
+    const belongs =
+      (f.sharedStudentIds || []).includes(studentId) ||
+      (normOld && emails.includes(normOld)) ||
+      (f.sharedClassIds || []).some((cid) => enrolledClassIds.has(cid));
+    if (belongs && !emails.includes(normNew)) {
+      const next = Array.from(new Set([...emails.filter((e) => e !== normOld), normNew])).slice(0, 80);
+      await updateMaterialFolder(f.id, { sharedStudentEmails: next }, role);
+      updatedCount++;
+    }
+  }
+
+  for (const les of collections.lessons || []) {
+    if (les.deleted) continue;
+    const emails = (les.studentEmails || []).map(normalizeEmail);
+    const belongs =
+      (les.studentIds || []).includes(studentId) ||
+      (normOld && emails.includes(normOld)) ||
+      (les.classId && enrolledClassIds.has(les.classId));
+    if (belongs && !emails.includes(normNew)) {
+      const next = Array.from(new Set([...emails.filter((e) => e !== normOld), normNew])).slice(0, 80);
+      await updateLesson(les.id, { studentEmails: next }, role);
+      updatedCount++;
+    }
+  }
+
+  for (const act of collections.activities || []) {
+    if (act.deleted) continue;
+    const emails = (act.studentEmails || []).map(normalizeEmail);
+    const belongs =
+      (act.studentIds || []).includes(studentId) ||
+      (normOld && emails.includes(normOld)) ||
+      (act.classId && enrolledClassIds.has(act.classId));
+    if (belongs && !emails.includes(normNew)) {
+      const next = Array.from(new Set([...emails.filter((e) => e !== normOld), normNew])).slice(0, 80);
+      await updateActivity(act.id, { studentEmails: next }, role);
+      updatedCount++;
+    }
+  }
+
+  return updatedCount;
+}
