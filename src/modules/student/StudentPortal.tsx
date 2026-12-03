@@ -1,14 +1,25 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
+  CalendarPlus,
+  CheckCircle2,
+  Clock,
+  Code2,
   Download,
   ExternalLink,
+  Eye,
   FileCheck2,
+  FileText,
   FolderOpen,
   Link2,
+  MessageSquareText,
+  PlayCircle,
+  RefreshCw,
   Repeat,
+  Search,
   Send,
   Upload,
+  X,
 } from 'lucide-react';
 import { PolarAngleAxis, PolarGrid, Radar, RadarChart, ResponsiveContainer, Tooltip } from 'recharts';
 import { useAuth } from '../../contexts/AuthContext';
@@ -16,23 +27,73 @@ import { useData } from '../../contexts/DataContext';
 import { useToast } from '../../contexts/ToastContext';
 import {
   createSubmission,
+  recordStudentMaterialProgress,
   resubmitStudentWork,
   sendMessage,
   updateStudent,
   uploadFileToStorage,
 } from '../../services/firestoreService';
-import { ActivityRecord, StudentNavKey, SubmissionAnswer } from '../../types/lms';
+import {
+  ActivityRecord,
+  MaterialFolderRecord,
+  MaterialRecord,
+  MaterialTrackingRecord,
+  MaterialTrackingStatus,
+  ResourceLink,
+  StudentNavKey,
+  SubmissionAnswer,
+} from '../../types/lms';
 import { ClassCoverIllustration } from '../../components/ClassCoverIllustration';
-import { formatDateBR, normalizeEmail } from '../../utils/security';
+import {
+  downloadLessonIcs,
+  downloadScheduleCollectionIcs,
+  formatDateBR,
+  formatIsoShortBR,
+  normalizeEmail,
+  sanitizeHtmlForSandbox,
+} from '../../utils/security';
 
 interface Props {
   activeView: StudentNavKey;
   onNavigate: (nav: StudentNavKey) => void;
 }
 
+const TRACKING_STATUS_META: Record<
+  MaterialTrackingStatus,
+  { label: string; badgeClass: string; dotClass: string }
+> = {
+  pending: {
+    label: 'Pendente',
+    badgeClass: 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30',
+    dotClass: 'bg-amber-500',
+  },
+  in_progress: {
+    label: 'Iniciado / Abriu',
+    badgeClass: 'bg-sky-500/15 text-sky-600 dark:text-sky-300 border border-sky-500/30',
+    dotClass: 'bg-sky-500',
+  },
+  completed: {
+    label: 'Finalizado',
+    badgeClass: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30',
+    dotClass: 'bg-emerald-500',
+  },
+};
+
 export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
   const { firebaseUser, isSuperAdmin, previewStudentEmail, setPreviewStudentEmail } = useAuth();
-  const { students, classes, lessons, materials, activities, submissions, links, messages, notifications } = useData();
+  const {
+    students,
+    classes,
+    lessons,
+    materials,
+    folders,
+    materialTrackings,
+    activities,
+    submissions,
+    links,
+    messages,
+    notifications,
+  } = useData();
   const { notify } = useToast();
 
   // Strictly resolve ONLY this student's identity (Admin can choose preview student; real Student sees ONLY own email!)
@@ -60,6 +121,17 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
     () => materials.filter((m) => !m.deleted && (m.studentEmails || []).includes(effectiveEmail)),
     [materials, effectiveEmail]
   );
+  const myFolders = useMemo(
+    () =>
+      folders.filter(
+        (f) => !f.deleted && (f.sharedStudentEmails || []).map(normalizeEmail).includes(effectiveEmail)
+      ),
+    [folders, effectiveEmail]
+  );
+  const myTrackings = useMemo(
+    () => materialTrackings.filter((t) => normalizeEmail(t.studentEmail) === effectiveEmail),
+    [materialTrackings, effectiveEmail]
+  );
   const myActivities = useMemo(
     () => activities.filter((a) => !a.deleted && a.status === 'published' && (a.studentEmails || []).includes(effectiveEmail)),
     [activities, effectiveEmail]
@@ -79,6 +151,250 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
         .sort((a, b) => String(a.id).localeCompare(String(b.id))),
     [messages, effectiveEmail]
   );
+
+  // Student Folder & Material Tracking states
+  const [selectedFolderName, setSelectedFolderName] = useState<string>('ALL');
+  const [materialSearch, setMaterialSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | MaterialTrackingStatus>('ALL');
+  const [previewMaterial, setPreviewMaterial] = useState<MaterialRecord | null>(null);
+  const [completeModalItem, setCompleteModalItem] = useState<{
+    targetKind: 'material' | 'folder' | 'link';
+    targetId: string;
+    targetTitle: string;
+    folderName: string;
+    teacherId: string;
+    existingTracking?: MaterialTrackingRecord;
+  } | null>(null);
+  const [studentNoteInput, setStudentNoteInput] = useState('');
+  const [savingTrackingId, setSavingTrackingId] = useState<string | null>(null);
+
+  const findTracking = (kind: 'material' | 'folder' | 'link', targetId: string) =>
+    myTrackings.find((t) => t.targetKind === kind && t.targetId === targetId);
+
+  const recordProgress = async (params: {
+    targetKind: 'material' | 'folder' | 'link';
+    targetId: string;
+    targetTitle: string;
+    folderName?: string;
+    teacherId?: string;
+    status: 'in_progress' | 'completed';
+    studentNote?: string;
+    silent?: boolean;
+  }) => {
+    if (!effectiveEmail) return;
+    const existing = findTracking(params.targetKind, params.targetId);
+    // Avoid redundant writes if already in same or higher state when auto-marking opened
+    if (
+      params.silent &&
+      existing &&
+      (existing.status === 'completed' || (existing.status === 'in_progress' && params.status === 'in_progress'))
+    ) {
+      return;
+    }
+    const resolvedTeacherId = params.teacherId || existing?.teacherId || myStudent?.teacherId || '';
+    if (!resolvedTeacherId) return;
+
+    setSavingTrackingId(params.targetId);
+    try {
+      await recordStudentMaterialProgress({
+        existingTracking: existing,
+        teacherId: resolvedTeacherId,
+        targetKind: params.targetKind,
+        targetId: params.targetId,
+        targetTitle: params.targetTitle,
+        folderName: params.folderName || '',
+        studentId: myStudent?.id || '',
+        studentName: myStudent?.fullName || effectiveEmail,
+        studentEmail: effectiveEmail,
+        status: params.status,
+        studentNote: params.studentNote,
+      });
+      if (!params.silent) {
+        notify(
+          'success',
+          params.status === 'completed'
+            ? 'Marcado como finalizado! Seu professor já consegue acompanhar.'
+            : 'Progresso atualizado para iniciado.'
+        );
+      }
+    } catch {
+      if (!params.silent) notify('error', 'Não foi possível atualizar o status deste item.');
+    } finally {
+      setSavingTrackingId(null);
+    }
+  };
+
+  // Unified list of student folders (persisted shared folders + virtual folders from materials/links)
+  const studentFolderCards = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        name: string;
+        folderDoc?: MaterialFolderRecord;
+        color: string;
+        description: string;
+        sentDate: string;
+        dueDate: string;
+        materials: MaterialRecord[];
+        links: ResourceLink[];
+      }
+    >();
+
+    for (const f of myFolders) {
+      map.set(f.name, {
+        name: f.name,
+        folderDoc: f,
+        color: f.color || '#7c3aed',
+        description: f.description || '',
+        sentDate: f.sentDate || '',
+        dueDate: f.dueDate || '',
+        materials: [],
+        links: [],
+      });
+    }
+
+    for (const m of myMaterials) {
+      const fName = m.folder || 'Geral';
+      const current = map.get(fName) || {
+        name: fName,
+        color: '#6366f1',
+        description: '',
+        sentDate: m.sentDate || '',
+        dueDate: '',
+        materials: [],
+        links: [],
+      };
+      if (!current.sentDate && m.sentDate) current.sentDate = m.sentDate;
+      current.materials.push(m);
+      map.set(fName, current);
+    }
+
+    for (const lnk of myLinks) {
+      const fName = lnk.folder || lnk.collectionName || 'Geral';
+      const current = map.get(fName) || {
+        name: fName,
+        color: '#0ea5e9',
+        description: '',
+        sentDate: '',
+        dueDate: '',
+        materials: [],
+        links: [],
+      };
+      current.links.push(lnk);
+      map.set(fName, current);
+    }
+
+    return Array.from(map.values())
+      .map((entry) => {
+        const folderTracking = entry.folderDoc
+          ? findTracking('folder', entry.folderDoc.id)
+          : myTrackings.find((t) => t.targetKind === 'folder' && t.folderName === entry.name);
+
+        const itemStatuses: MaterialTrackingStatus[] = [
+          ...entry.materials.map((m) => findTracking('material', m.id)?.status || 'pending'),
+          ...entry.links.map((l) => findTracking('link', l.id)?.status || 'pending'),
+        ];
+
+        const totalItems = itemStatuses.length;
+        const completed = itemStatuses.filter((s) => s === 'completed').length;
+        const inProgress = itemStatuses.filter((s) => s === 'in_progress').length;
+        const pending = itemStatuses.filter((s) => s === 'pending').length;
+        const progressPct = totalItems > 0 ? Math.round((completed / totalItems) * 100) : folderTracking?.status === 'completed' ? 100 : 0;
+
+        let derivedStatus: MaterialTrackingStatus = 'pending';
+        if (totalItems > 0) {
+          if (completed === totalItems) derivedStatus = 'completed';
+          else if (completed > 0 || inProgress > 0 || folderTracking?.status === 'in_progress') derivedStatus = 'in_progress';
+        } else if (folderTracking) {
+          derivedStatus = folderTracking.status;
+        }
+
+        return {
+          ...entry,
+          folderTracking,
+          totalItems,
+          completed,
+          inProgress,
+          pending,
+          progressPct,
+          derivedStatus,
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [myFolders, myMaterials, myLinks, myTrackings]);
+
+  // Overall material + link tracking counts for Student Dashboard KPIs
+  const trackingSummary = useMemo(() => {
+    const statuses: MaterialTrackingStatus[] = [
+      ...myMaterials.map((m) => findTracking('material', m.id)?.status || 'pending'),
+      ...myLinks.map((l) => findTracking('link', l.id)?.status || 'pending'),
+    ];
+    return {
+      total: statuses.length,
+      pending: statuses.filter((s) => s === 'pending').length,
+      inProgress: statuses.filter((s) => s === 'in_progress').length,
+      completed: statuses.filter((s) => s === 'completed').length,
+    };
+  }, [myMaterials, myLinks, myTrackings]);
+
+  const handleOpenMaterial = (m: MaterialRecord) => {
+    setPreviewMaterial(m);
+    const existing = findTracking('material', m.id);
+    void recordProgress({
+      targetKind: 'material',
+      targetId: m.id,
+      targetTitle: m.title,
+      folderName: m.folder || 'Geral',
+      teacherId: m.teacherId,
+      status: existing?.status === 'completed' ? 'completed' : 'in_progress',
+      silent: true,
+    });
+  };
+
+  const handleDownloadMaterial = (m: MaterialRecord) => {
+    const existing = findTracking('material', m.id);
+    void recordProgress({
+      targetKind: 'material',
+      targetId: m.id,
+      targetTitle: m.title,
+      folderName: m.folder || 'Geral',
+      teacherId: m.teacherId,
+      status: existing?.status === 'completed' ? 'completed' : 'in_progress',
+      silent: true,
+    });
+
+    if (m.fileType === 'HTML' || m.htmlContent) {
+      const safeHtml = sanitizeHtmlForSandbox(m.htmlContent || '');
+      const blob = new Blob([safeHtml], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = m.fileName?.endsWith('.html') ? m.fileName : `${m.title}.html`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify('info', 'Material HTML baixado');
+      return;
+    }
+
+    const src = m.storageUrl || m.inlinePreview;
+    if (src) {
+      const a = document.createElement('a');
+      a.href = src;
+      a.download = m.fileName;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.click();
+    } else {
+      const blob = new Blob([`${m.title}\n\n${m.description || ''}`], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${m.title}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+    notify('info', 'Material baixado');
+  };
 
   // Interactive submission / quiz state
   const [activeActivity, setActiveActivity] = useState<ActivityRecord | null>(null);
@@ -262,9 +578,13 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
               <p className="text-xs text-blue-200 mt-0.5">{mySubmissions.length} entregues</p>
             </button>
             <button onClick={() => onNavigate('student_materials')} className="text-left rounded-2xl p-4 bg-gradient-to-br from-indigo-600 to-slate-800 text-white">
-              <p className="text-xs text-indigo-100">Materiais Disponíveis</p>
-              <p className="font-display text-2xl font-extrabold tabular-nums mt-1">{myMaterials.length}</p>
-              <p className="text-xs text-indigo-200 mt-0.5">Prontos para download</p>
+              <p className="text-xs text-indigo-100">Pastas & Materiais</p>
+              <p className="font-display text-2xl font-extrabold tabular-nums mt-1">
+                {studentFolderCards.length} pastas · {trackingSummary.total} itens
+              </p>
+              <p className="text-xs text-indigo-200 mt-0.5">
+                {trackingSummary.pending} pendentes · {trackingSummary.inProgress} iniciados · {trackingSummary.completed} finalizados
+              </p>
             </button>
             <button onClick={() => onNavigate('student_progress')} className="text-left rounded-2xl p-4 bg-gradient-to-br from-emerald-600 to-teal-700 text-white">
               <p className="text-xs text-emerald-100">Meu Progresso ({myStudent?.cefrLevel || 'CEFR'})</p>
@@ -272,6 +592,54 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
               <p className="text-xs text-emerald-200 mt-0.5">Frequência: {myStudent?.attendanceRate ?? 100}%</p>
             </button>
           </div>
+
+          {studentFolderCards.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-base font-bold flex items-center gap-2">
+                  <FolderOpen className="w-4 h-4 text-violet-500" /> Pastas Compartilhadas pelo Professor
+                </h2>
+                <button
+                  onClick={() => onNavigate('student_materials')}
+                  className="text-xs font-semibold text-violet-500 hover:underline"
+                >
+                  Abrir painel completo →
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {studentFolderCards.slice(0, 3).map((fc) => {
+                  const meta = TRACKING_STATUS_META[fc.derivedStatus];
+                  return (
+                    <button
+                      key={fc.name}
+                      onClick={() => {
+                        setSelectedFolderName(fc.name);
+                        onNavigate('student_materials');
+                      }}
+                      className="text-left p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-violet-500 bg-slate-50/70 dark:bg-[#19203E] transition-colors space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-sm font-bold truncate">
+                          <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: fc.color }} />
+                          <span className="truncate">{fc.name}</span>
+                        </span>
+                        <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${meta.badgeClass}`}>
+                          {meta.label}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        {fc.materials.length} arquivo(s) · {fc.links.length} link(s)
+                        {fc.dueDate ? ` · Prazo ${formatDateBR(fc.dueDate)}` : ''}
+                      </p>
+                      <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                        <div className="h-full bg-emerald-500 rounded-full transition-all" style={{ width: `${fc.progressPct}%` }} />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             <div className="lg:col-span-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-5">
@@ -372,140 +740,638 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
 
       {/* 4. LESSONS & CALENDAR */}
       {(activeView === 'student_lessons' || activeView === 'student_calendar') && (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] divide-y divide-slate-100 dark:divide-slate-800">
-          {myLessons.length === 0 ? (
-            <p className="p-10 text-center text-sm text-slate-500">Nenhuma aula agendada.</p>
-          ) : (
-            myLessons.map((l) => {
-              const lessonMats = myMaterials.filter((m) => (l.materialIds || []).includes(m.id));
-              const lessonLinks = myLinks.filter((lnk) => (l.linkIds || []).includes(lnk.id));
-              const lessonActs = myActivities.filter((a) => (l.activityIds || []).includes(a.id));
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 className="font-display text-xl font-bold">
+                {activeView === 'student_calendar' ? 'Meu Calendário de Aulas' : 'Minhas Aulas'}
+              </h1>
+              <p className="text-xs text-slate-500">
+                Acompanhe suas aulas agendadas e fixas semanais e salve diretamente na sua agenda.
+              </p>
+            </div>
+            {myLessons.length > 0 && (
+              <button
+                onClick={() => {
+                  downloadScheduleCollectionIcs(myStudent?.fullName || 'minhas-aulas', myLessons);
+                  notify('success', 'Agenda completa (.ics) baixada!');
+                }}
+                className="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <CalendarPlus className="w-3.5 h-3.5" /> Baixar Toda Agenda (.ics)
+              </button>
+            )}
+          </div>
 
-              return (
-                <div key={l.id} className="p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div className="flex items-center gap-3">
-                      <Calendar className="w-5 h-5 text-violet-500 shrink-0" />
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-sm font-bold">{l.title}</p>
-                          {l.scheduleType === 'weekly_fixed' && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-500 text-[10px] font-bold">
-                              <Repeat className="w-3 h-3" /> Semanal Fixa
-                            </span>
-                          )}
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] divide-y divide-slate-100 dark:divide-slate-800">
+            {myLessons.length === 0 ? (
+              <p className="p-10 text-center text-sm text-slate-500">Nenhuma aula agendada.</p>
+            ) : (
+              myLessons.map((l) => {
+                const lessonMats = myMaterials.filter((m) => (l.materialIds || []).includes(m.id));
+                const lessonLinks = myLinks.filter((lnk) => (l.linkIds || []).includes(lnk.id));
+                const lessonActs = myActivities.filter((a) => (l.activityIds || []).includes(a.id));
+
+                return (
+                  <div key={l.id} className="p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <Calendar className="w-5 h-5 text-violet-500 shrink-0" />
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-bold">{l.title}</p>
+                            {l.scheduleType === 'weekly_fixed' && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-500 text-[10px] font-bold">
+                                <Repeat className="w-3 h-3" /> Semanal Fixa
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-500">
+                            {formatDateBR(l.date)} às {l.time} · {l.durationMin || 60} min · {l.className || 'Aula Individual'}
+                            {l.topic ? ` · ${l.topic}` : ''}
+                          </p>
                         </div>
-                        <p className="text-xs text-slate-500">
-                          {formatDateBR(l.date)} às {l.time} · {l.className || 'Individual'}
-                          {l.topic ? ` · ${l.topic}` : ''}
-                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          onClick={() => {
+                            downloadLessonIcs(l);
+                            notify('info', 'Arquivo .ics da aula baixado');
+                          }}
+                          className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-violet-500 text-xs font-semibold inline-flex items-center gap-1"
+                        >
+                          <CalendarPlus className="w-3.5 h-3.5 text-violet-500" /> Salvar (.ics)
+                        </button>
+                        {l.meetingUrl && (
+                          <a
+                            href={l.meetingUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            Entrar na aula <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
                       </div>
                     </div>
-                    {l.meetingUrl && (
-                      <a
-                        href={l.meetingUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-semibold inline-flex items-center gap-1"
-                      >
-                        Entrar na aula <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
+
+                    {l.notes && (
+                      <p className="text-xs text-slate-600 dark:text-slate-300 pl-8">{l.notes}</p>
+                    )}
+
+                    {(lessonMats.length > 0 || lessonLinks.length > 0 || lessonActs.length > 0) && (
+                      <div className="flex flex-wrap items-center gap-2 pl-8">
+                        {lessonMats.map((m) => (
+                          <button
+                            key={m.id}
+                            onClick={() => handleOpenMaterial(m)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-violet-500/10 text-violet-500 text-xs font-semibold hover:bg-violet-500/20"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" /> {m.title}
+                          </button>
+                        ))}
+                        {lessonLinks.map((lnk) => (
+                          <a
+                            key={lnk.id}
+                            href={lnk.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => {
+                              const existing = findTracking('link', lnk.id);
+                              void recordProgress({
+                                targetKind: 'link',
+                                targetId: lnk.id,
+                                targetTitle: lnk.title,
+                                folderName: lnk.folder || lnk.collectionName || 'Geral',
+                                teacherId: lnk.teacherId,
+                                status: existing?.status === 'completed' ? 'completed' : 'in_progress',
+                                silent: true,
+                              });
+                            }}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/10 text-sky-500 text-xs font-semibold hover:bg-sky-500/20"
+                          >
+                            <Link2 className="w-3.5 h-3.5" /> {lnk.title}
+                          </a>
+                        ))}
+                        {lessonActs.map((act) => (
+                          <button
+                            key={act.id}
+                            onClick={() =>
+                              onNavigate(
+                                act.type === 'quiz' || act.type === 'assessment'
+                                  ? 'student_assessments'
+                                  : 'student_activities'
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-500 text-xs font-semibold hover:bg-emerald-500/20"
+                          >
+                            <FileCheck2 className="w-3.5 h-3.5" /> {act.title}
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
 
-                  {l.notes && (
-                    <p className="text-xs text-slate-600 dark:text-slate-300 pl-8">{l.notes}</p>
-                  )}
+      {/* 5. STUDENT FOLDERS & MATERIALS TRACKING DASHBOARD */}
+      {activeView === 'student_materials' && (() => {
+        const activeFolderObj =
+          selectedFolderName === 'ALL'
+            ? null
+            : studentFolderCards.find((fc) => fc.name === selectedFolderName) || null;
 
-                  {(lessonMats.length > 0 || lessonLinks.length > 0 || lessonActs.length > 0) && (
-                    <div className="flex flex-wrap items-center gap-2 pl-8">
-                      {lessonMats.map((m) => (
-                        <button
-                          key={m.id}
-                          onClick={() => onNavigate('student_materials')}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-violet-500/10 text-violet-500 text-xs font-semibold hover:bg-violet-500/20"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" /> {m.title}
-                        </button>
-                      ))}
-                      {lessonLinks.map((lnk) => (
-                        <a
-                          key={lnk.id}
-                          href={lnk.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/10 text-sky-500 text-xs font-semibold hover:bg-sky-500/20"
-                        >
-                          <Link2 className="w-3.5 h-3.5" /> {lnk.title}
-                        </a>
-                      ))}
-                      {lessonActs.map((act) => (
-                        <button
-                          key={act.id}
-                          onClick={() =>
-                            onNavigate(
-                              act.type === 'quiz' || act.type === 'assessment'
-                                ? 'student_assessments'
-                                : 'student_activities'
-                            )
+        const searchLower = materialSearch.trim().toLowerCase();
+
+        const visibleMaterials = myMaterials.filter((m) => {
+          const fName = m.folder || 'Geral';
+          if (selectedFolderName !== 'ALL' && fName !== selectedFolderName) return false;
+          const trk = findTracking('material', m.id);
+          const st: MaterialTrackingStatus = trk?.status || 'pending';
+          if (statusFilter !== 'ALL' && st !== statusFilter) return false;
+          if (
+            searchLower &&
+            !`${m.title} ${m.description} ${m.fileName} ${fName}`.toLowerCase().includes(searchLower)
+          ) {
+            return false;
+          }
+          return true;
+        });
+
+        const visibleLinks = myLinks.filter((lnk) => {
+          const fName = lnk.folder || lnk.collectionName || 'Geral';
+          if (selectedFolderName !== 'ALL' && fName !== selectedFolderName) return false;
+          const trk = findTracking('link', lnk.id);
+          const st: MaterialTrackingStatus = trk?.status || 'pending';
+          if (statusFilter !== 'ALL' && st !== statusFilter) return false;
+          if (
+            searchLower &&
+            !`${lnk.title} ${lnk.description} ${lnk.category} ${fName}`.toLowerCase().includes(searchLower)
+          ) {
+            return false;
+          }
+          return true;
+        });
+
+        return (
+          <div className="space-y-5">
+            {/* Header & Color-coded Status KPIs */}
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <h1 className="font-display text-xl font-bold">Minhas Pastas & Materiais</h1>
+                <p className="text-xs text-slate-500">
+                  Acesse suas pastas compartilhadas, leia conteúdos interativos, confira anotações do professor e marque o que já realizou.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <button
+                  onClick={() => setStatusFilter(statusFilter === 'pending' ? 'ALL' : 'pending')}
+                  className={`px-3 py-1.5 rounded-xl font-bold inline-flex items-center gap-1.5 border transition-colors ${
+                    statusFilter === 'pending'
+                      ? 'bg-amber-500 text-white border-amber-500'
+                      : 'bg-amber-500/10 text-amber-600 dark:text-amber-300 border-amber-500/30'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5" /> Pendentes: {trackingSummary.pending}
+                </button>
+                <button
+                  onClick={() => setStatusFilter(statusFilter === 'in_progress' ? 'ALL' : 'in_progress')}
+                  className={`px-3 py-1.5 rounded-xl font-bold inline-flex items-center gap-1.5 border transition-colors ${
+                    statusFilter === 'in_progress'
+                      ? 'bg-sky-600 text-white border-sky-600'
+                      : 'bg-sky-500/10 text-sky-600 dark:text-sky-300 border-sky-500/30'
+                  }`}
+                >
+                  <PlayCircle className="w-3.5 h-3.5" /> Iniciados: {trackingSummary.inProgress}
+                </button>
+                <button
+                  onClick={() => setStatusFilter(statusFilter === 'completed' ? 'ALL' : 'completed')}
+                  className={`px-3 py-1.5 rounded-xl font-bold inline-flex items-center gap-1.5 border transition-colors ${
+                    statusFilter === 'completed'
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 border-emerald-500/30'
+                  }`}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" /> Finalizados: {trackingSummary.completed}
+                </button>
+              </div>
+            </div>
+
+            {/* Shared Folders Selector Grid */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Pastas Compartilhadas ({studentFolderCards.length})
+                </h2>
+                {selectedFolderName !== 'ALL' && (
+                  <button
+                    onClick={() => setSelectedFolderName('ALL')}
+                    className="text-xs font-semibold text-violet-500 hover:underline"
+                  >
+                    Ver todas as pastas
+                  </button>
+                )}
+              </div>
+
+              {studentFolderCards.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-sm text-slate-500">
+                  Nenhuma pasta ou material compartilhado ainda. Assim que seu professor enviar conteúdos, eles aparecerão aqui.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <button
+                    onClick={() => setSelectedFolderName('ALL')}
+                    className={`text-left rounded-2xl p-4 border transition-all ${
+                      selectedFolderName === 'ALL'
+                        ? 'border-violet-500 bg-violet-500/10 shadow-sm'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] hover:border-violet-400'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <FolderOpen className="w-5 h-5 text-violet-500" />
+                      <span className="text-[11px] font-bold text-slate-500">{trackingSummary.total} itens</span>
+                    </div>
+                    <p className="font-display text-sm font-bold mt-2">Todas as Pastas</p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      {trackingSummary.completed}/{trackingSummary.total} concluídos
+                    </p>
+                  </button>
+
+                  {studentFolderCards.map((fc) => {
+                    const isSelected = selectedFolderName === fc.name;
+                    const meta = TRACKING_STATUS_META[fc.derivedStatus];
+                    return (
+                      <button
+                        key={fc.name}
+                        onClick={() => {
+                          setSelectedFolderName(fc.name);
+                          if (fc.folderDoc) {
+                            void recordProgress({
+                              targetKind: 'folder',
+                              targetId: fc.folderDoc.id,
+                              targetTitle: `Pasta: ${fc.name}`,
+                              folderName: fc.name,
+                              teacherId: fc.folderDoc.teacherId,
+                              status: fc.folderTracking?.status === 'completed' ? 'completed' : 'in_progress',
+                              silent: true,
+                            });
                           }
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-500 text-xs font-semibold hover:bg-emerald-500/20"
-                        >
-                          <FileCheck2 className="w-3.5 h-3.5" /> {act.title}
-                        </button>
-                      ))}
+                        }}
+                        className={`text-left rounded-2xl p-4 border transition-all space-y-2 ${
+                          isSelected
+                            ? 'border-violet-500 bg-violet-500/10 shadow-sm'
+                            : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] hover:border-violet-400'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="w-8 h-8 rounded-xl flex items-center justify-center text-white shrink-0" style={{ backgroundColor: fc.color }}>
+                            <FolderOpen className="w-4 h-4" />
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${meta.badgeClass}`}>
+                            {meta.label}
+                          </span>
+                        </div>
+                        <div>
+                          <p className="font-display text-sm font-bold truncate">{fc.name}</p>
+                          <p className="text-[11px] text-slate-500">
+                            {fc.materials.length} arquivo(s) · {fc.links.length} link(s)
+                          </p>
+                        </div>
+                        {(fc.sentDate || fc.dueDate) && (
+                          <p className="text-[10px] text-slate-500">
+                            {fc.sentDate ? `Envio: ${formatDateBR(fc.sentDate)}` : ''}
+                            {fc.sentDate && fc.dueDate ? ' · ' : ''}
+                            {fc.dueDate ? `Prazo: ${formatDateBR(fc.dueDate)}` : ''}
+                          </p>
+                        )}
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[10px] font-semibold text-slate-500">
+                            <span>Progresso</span>
+                            <span className="tabular-nums">{fc.progressPct}%</span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                            <div className="h-full bg-emerald-500 rounded-full transition-all" style={{ width: `${fc.progressPct}%` }} />
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Active Folder Banner with Teacher Notes & Folder Completion Action */}
+            {activeFolderObj && (
+              <div className="rounded-2xl border border-violet-500/30 bg-violet-500/5 p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="w-3 h-3 rounded-full" style={{ backgroundColor: activeFolderObj.color }} />
+                    <h3 className="font-display text-base font-bold">{activeFolderObj.name}</h3>
+                    {activeFolderObj.sentDate && (
+                      <span className="text-[11px] px-2 py-0.5 rounded-md bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        Enviada em {formatDateBR(activeFolderObj.sentDate)}
+                      </span>
+                    )}
+                    {activeFolderObj.dueDate && (
+                      <span className="text-[11px] px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-300 font-semibold">
+                        Prazo: {formatDateBR(activeFolderObj.dueDate)}
+                      </span>
+                    )}
+                  </div>
+                  {activeFolderObj.description && (
+                    <p className="text-xs text-slate-600 dark:text-slate-300">{activeFolderObj.description}</p>
+                  )}
+                  {activeFolderObj.folderTracking?.teacherNotes && (
+                    <div className="mt-1.5 inline-flex items-start gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-800 dark:text-amber-200">
+                      <MessageSquareText className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+                      <span>
+                        <strong>Recado do Professor:</strong> {activeFolderObj.folderTracking.teacherNotes}
+                      </span>
                     </div>
                   )}
                 </div>
-              );
-            })
-          )}
-        </div>
-      )}
-
-      {/* 5. MATERIALS */}
-      {activeView === 'student_materials' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {myMaterials.length === 0 ? (
-            <p className="text-sm text-slate-500">Nenhum material recebido ainda.</p>
-          ) : (
-            myMaterials.map((m) => (
-              <div key={m.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 flex flex-col justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2 text-violet-500 text-xs font-bold"><FolderOpen className="w-4 h-4" /> {m.fileType} · v{m.version}</div>
-                  <h3 className="text-sm font-bold mt-1.5">{m.title}</h3>
-                  <p className="text-xs text-slate-500 mt-1">{m.description}</p>
-                </div>
-                <button
-                  onClick={() => {
-                    const src = m.storageUrl || m.inlinePreview;
-                    if (src) {
-                      const a = document.createElement('a');
-                      a.href = src;
-                      a.download = m.fileName;
-                      a.target = '_blank';
-                      a.rel = 'noopener noreferrer';
-                      a.click();
-                    } else {
-                      const blob = new Blob([`${m.title}\n\n${m.description || ''}`], { type: 'text/plain' });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = `${m.title}.txt`;
-                      a.click();
-                      URL.revokeObjectURL(url);
-                    }
-                    notify('info', 'Material baixado');
-                  }}
-                  className="inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-violet-600 text-white text-xs font-semibold"
-                >
-                  <Download className="w-3.5 h-3.5" /> Baixar {m.fileName}
-                </button>
+                {activeFolderObj.folderDoc && (
+                  <button
+                    disabled={savingTrackingId === activeFolderObj.folderDoc.id}
+                    onClick={() => {
+                      setCompleteModalItem({
+                        targetKind: 'folder',
+                        targetId: activeFolderObj.folderDoc!.id,
+                        targetTitle: `Pasta: ${activeFolderObj.name}`,
+                        folderName: activeFolderObj.name,
+                        teacherId: activeFolderObj.folderDoc!.teacherId,
+                        existingTracking: activeFolderObj.folderTracking,
+                      });
+                      setStudentNoteInput(activeFolderObj.folderTracking?.studentNote || '');
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    {activeFolderObj.folderTracking?.status === 'completed'
+                      ? 'Pasta Finalizada (Editar Nota)'
+                      : 'Marcar Pasta como Realizada'}
+                  </button>
+                )}
               </div>
-            ))
-          )}
-        </div>
-      )}
+            )}
+
+            {/* Search & Filter Row */}
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="relative flex-1 min-w-[220px]">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={materialSearch}
+                  onChange={(e) => setMaterialSearch(e.target.value)}
+                  placeholder="Buscar material, conteúdo HTML ou link..."
+                  className="w-full pl-9 pr-3 py-2 text-sm rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-800"
+                />
+              </div>
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as 'ALL' | MaterialTrackingStatus)}
+                className="px-3 py-2 text-xs font-semibold rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-800"
+              >
+                <option value="ALL">Todos os status</option>
+                <option value="pending">Pendentes</option>
+                <option value="in_progress">Iniciados / Abertos</option>
+                <option value="completed">Finalizados</option>
+              </select>
+            </div>
+
+            {/* Materials & HTML Files Cards */}
+            <div className="space-y-3">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                Arquivos & Páginas Interativas ({visibleMaterials.length})
+              </h3>
+              {visibleMaterials.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4">Nenhum arquivo encontrado com os filtros atuais.</p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {visibleMaterials.map((m) => {
+                    const trk = findTracking('material', m.id);
+                    const status: MaterialTrackingStatus = trk?.status || 'pending';
+                    const meta = TRACKING_STATUS_META[status];
+                    const isHtml = m.fileType === 'HTML' || Boolean(m.htmlContent);
+
+                    return (
+                      <div
+                        key={m.id}
+                        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 flex flex-col justify-between gap-3"
+                      >
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-violet-500">
+                              {isHtml ? <Code2 className="w-4 h-4 text-fuchsia-500" /> : <FileText className="w-4 h-4" />}
+                              {m.fileType} · v{m.version} · {m.folder || 'Geral'}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${meta.badgeClass}`}>
+                              {meta.label}
+                            </span>
+                          </div>
+
+                          <div>
+                            <h4 className="text-sm font-bold">{m.title}</h4>
+                            {m.description && <p className="text-xs text-slate-500 mt-1 line-clamp-2">{m.description}</p>}
+                          </div>
+
+                          {/* Dates & Tracking Timestamps */}
+                          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-500">
+                            {(trk?.sentDate || m.sentDate) && (
+                              <span>Envio: <strong>{formatDateBR(trk?.sentDate || m.sentDate)}</strong></span>
+                            )}
+                            {trk?.dueDate && (
+                              <span className="text-amber-600 dark:text-amber-300">
+                                Prazo: <strong>{formatDateBR(trk.dueDate)}</strong>
+                              </span>
+                            )}
+                            {trk?.resentCount ? (
+                              <span className="inline-flex items-center gap-0.5 text-violet-500 font-semibold">
+                                <RefreshCw className="w-3 h-3" /> Reenviado {trk.resentCount}x
+                              </span>
+                            ) : null}
+                          </div>
+
+                          {(trk?.openedAt || trk?.completedAt) && (
+                            <div className="text-[10px] text-slate-400 space-y-0.5">
+                              {trk.openedAt && <p>Abriu em: {formatIsoShortBR(trk.openedAt)}</p>}
+                              {trk.completedAt && <p className="text-emerald-500 font-semibold">Finalizado em: {formatIsoShortBR(trk.completedAt)}</p>}
+                            </div>
+                          )}
+
+                          {/* Teacher Notes Highlight */}
+                          {trk?.teacherNotes && (
+                            <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-800 dark:text-amber-200">
+                              <strong className="block text-[10px] uppercase tracking-wide text-amber-600 dark:text-amber-400">
+                                Anotação do Professor
+                              </strong>
+                              {trk.teacherNotes}
+                            </div>
+                          )}
+
+                          {trk?.studentNote && (
+                            <div className="p-2 rounded-xl bg-emerald-500/10 text-[11px] text-emerald-700 dark:text-emerald-300">
+                              <strong>Minha nota:</strong> {trk.studentNote}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              onClick={() => handleOpenMaterial(m)}
+                              className="inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold"
+                            >
+                              <Eye className="w-3.5 h-3.5" /> {isHtml ? 'Abrir HTML' : 'Visualizar'}
+                            </button>
+                            <button
+                              onClick={() => handleDownloadMaterial(m)}
+                              className="inline-flex items-center justify-center gap-1.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-violet-500 text-xs font-semibold"
+                            >
+                              <Download className="w-3.5 h-3.5" /> Baixar
+                            </button>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            {status === 'pending' && (
+                              <button
+                                disabled={savingTrackingId === m.id}
+                                onClick={() =>
+                                  void recordProgress({
+                                    targetKind: 'material',
+                                    targetId: m.id,
+                                    targetTitle: m.title,
+                                    folderName: m.folder || 'Geral',
+                                    teacherId: m.teacherId,
+                                    status: 'in_progress',
+                                  })
+                                }
+                                className="flex-1 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 text-sky-600 dark:text-sky-300 text-xs font-semibold inline-flex items-center justify-center gap-1"
+                              >
+                                <PlayCircle className="w-3.5 h-3.5" /> Iniciar
+                              </button>
+                            )}
+                            <button
+                              disabled={savingTrackingId === m.id}
+                              onClick={() => {
+                                setCompleteModalItem({
+                                  targetKind: 'material',
+                                  targetId: m.id,
+                                  targetTitle: m.title,
+                                  folderName: m.folder || 'Geral',
+                                  teacherId: m.teacherId,
+                                  existingTracking: trk,
+                                });
+                                setStudentNoteInput(trk?.studentNote || '');
+                              }}
+                              className={`flex-1 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1 ${
+                                status === 'completed'
+                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30'
+                                  : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                              }`}
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              {status === 'completed' ? 'Realizado ✓' : 'Marcar Realizado'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Links inside Folder */}
+            {visibleLinks.length > 0 && (
+              <div className="space-y-3 pt-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Links de Estudo na Pasta ({visibleLinks.length})
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {visibleLinks.map((lnk) => {
+                    const trk = findTracking('link', lnk.id);
+                    const status: MaterialTrackingStatus = trk?.status || 'pending';
+                    const meta = TRACKING_STATUS_META[status];
+
+                    return (
+                      <div
+                        key={lnk.id}
+                        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 flex flex-col justify-between gap-3"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-sky-500 inline-flex items-center gap-1">
+                              <Link2 className="w-3.5 h-3.5" /> {lnk.folder || lnk.collectionName} · {lnk.category}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${meta.badgeClass}`}>
+                              {meta.label}
+                            </span>
+                          </div>
+                          <p className="text-sm font-bold">{lnk.title}</p>
+                          {lnk.description && <p className="text-xs text-slate-500">{lnk.description}</p>}
+                          {trk?.teacherNotes && (
+                            <p className="text-xs p-2 rounded-lg bg-amber-500/10 text-amber-800 dark:text-amber-200">
+                              <strong>Professor:</strong> {trk.teacherNotes}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                          <a
+                            href={lnk.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() =>
+                              void recordProgress({
+                                targetKind: 'link',
+                                targetId: lnk.id,
+                                targetTitle: lnk.title,
+                                folderName: lnk.folder || lnk.collectionName || 'Geral',
+                                teacherId: lnk.teacherId,
+                                status: status === 'completed' ? 'completed' : 'in_progress',
+                                silent: true,
+                              })
+                            }
+                            className="flex-1 py-1.5 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" /> Abrir Link
+                          </a>
+                          <button
+                            disabled={savingTrackingId === lnk.id}
+                            onClick={() => {
+                              setCompleteModalItem({
+                                targetKind: 'link',
+                                targetId: lnk.id,
+                                targetTitle: lnk.title,
+                                folderName: lnk.folder || lnk.collectionName || 'Geral',
+                                teacherId: lnk.teacherId,
+                                existingTracking: trk,
+                              });
+                              setStudentNoteInput(trk?.studentNote || '');
+                            }}
+                            className={`flex-1 py-1.5 px-3 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1 ${
+                              status === 'completed'
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30'
+                                : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            {status === 'completed' ? 'Realizado ✓' : 'Marcar Realizado'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* 6 & 8. ACTIVITIES & ASSESSMENTS (RUN QUIZZES OR SUBMIT WORK) */}
       {(activeView === 'student_activities' || activeView === 'student_assessments') && (
@@ -681,22 +1547,76 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
           {myLinks.length === 0 ? (
             <p className="text-sm text-slate-500">Nenhum link de estudo compartilhado ainda.</p>
           ) : (
-            myLinks.map((lnk) => (
-              <a
-                key={lnk.id}
-                href={lnk.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 hover:border-violet-500 transition-colors flex items-start justify-between gap-3"
-              >
-                <div>
-                  <p className="text-[11px] font-bold text-violet-500">{lnk.collectionName} · {lnk.category}</p>
-                  <p className="text-sm font-bold mt-0.5">{lnk.title}</p>
-                  <p className="text-xs text-slate-500 mt-1">{lnk.description}</p>
+            myLinks.map((lnk) => {
+              const trk = findTracking('link', lnk.id);
+              const status: MaterialTrackingStatus = trk?.status || 'pending';
+              const meta = TRACKING_STATUS_META[status];
+              return (
+                <div
+                  key={lnk.id}
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold text-violet-500">{lnk.collectionName} · {lnk.category}</p>
+                      <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${meta.badgeClass}`}>
+                        {meta.label}
+                      </span>
+                    </div>
+                    <p className="text-sm font-bold">{lnk.title}</p>
+                    <p className="text-xs text-slate-500">{lnk.description}</p>
+                    {trk?.teacherNotes && (
+                      <p className="text-xs p-2 rounded-lg bg-amber-500/10 text-amber-800 dark:text-amber-200 mt-1">
+                        <strong>Professor:</strong> {trk.teacherNotes}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <a
+                      href={lnk.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() =>
+                        void recordProgress({
+                          targetKind: 'link',
+                          targetId: lnk.id,
+                          targetTitle: lnk.title,
+                          folderName: lnk.folder || lnk.collectionName || 'Geral',
+                          teacherId: lnk.teacherId,
+                          status: status === 'completed' ? 'completed' : 'in_progress',
+                          silent: true,
+                        })
+                      }
+                      className="flex-1 py-1.5 px-3 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                    >
+                      Abrir link <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                    <button
+                      disabled={savingTrackingId === lnk.id}
+                      onClick={() => {
+                        setCompleteModalItem({
+                          targetKind: 'link',
+                          targetId: lnk.id,
+                          targetTitle: lnk.title,
+                          folderName: lnk.folder || lnk.collectionName || 'Geral',
+                          teacherId: lnk.teacherId,
+                          existingTracking: trk,
+                        });
+                        setStudentNoteInput(trk?.studentNote || '');
+                      }}
+                      className={`py-1.5 px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1 ${
+                        status === 'completed'
+                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30'
+                          : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {status === 'completed' ? 'Realizado' : 'Finalizar'}
+                    </button>
+                  </div>
                 </div>
-                <ExternalLink className="w-4 h-4 text-violet-500 shrink-0 mt-1" />
-              </a>
-            ))
+              );
+            })
           )}
         </div>
       )}
@@ -738,6 +1658,189 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
               <Send className="w-3.5 h-3.5" /> Enviar
             </button>
           </form>
+        </div>
+      )}
+
+      {/* SANDBOXED HTML & FILE PREVIEW MODAL */}
+      {previewMaterial && (() => {
+        const trk = findTracking('material', previewMaterial.id);
+        const isHtml = previewMaterial.fileType === 'HTML' || Boolean(previewMaterial.htmlContent);
+        const fileSrc = previewMaterial.storageUrl || previewMaterial.inlinePreview;
+        const isImage = ['JPG', 'JPEG', 'PNG', 'WEBP'].includes(previewMaterial.fileType.toUpperCase());
+        const isPdf = previewMaterial.fileType.toUpperCase() === 'PDF';
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 overflow-y-auto">
+            <div className="w-full max-w-4xl rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <span className="text-[11px] font-bold text-violet-500">
+                    {previewMaterial.folder || 'Geral'} · {previewMaterial.fileType} · v{previewMaterial.version}
+                  </span>
+                  <h2 className="font-display text-lg font-bold">{previewMaterial.title}</h2>
+                  {previewMaterial.description && (
+                    <p className="text-xs text-slate-500 mt-0.5">{previewMaterial.description}</p>
+                  )}
+                </div>
+                <button
+                  onClick={() => setPreviewMaterial(null)}
+                  className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800"
+                  aria-label="Fechar visualização"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {trk?.teacherNotes && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-800 dark:text-amber-200">
+                  <strong>Anotação do Professor:</strong> {trk.teacherNotes}
+                </div>
+              )}
+
+              {isHtml ? (
+                <iframe
+                  title={previewMaterial.title}
+                  sandbox=""
+                  srcDoc={sanitizeHtmlForSandbox(previewMaterial.htmlContent || '')}
+                  className="w-full h-[60vh] rounded-xl border border-slate-200 dark:border-slate-700 bg-white"
+                />
+              ) : isImage && fileSrc ? (
+                <div className="flex justify-center bg-slate-100 dark:bg-[#0f1428] rounded-xl p-3 max-h-[60vh] overflow-auto">
+                  <img src={fileSrc} alt={previewMaterial.title} className="max-h-[55vh] rounded-lg object-contain" />
+                </div>
+              ) : isPdf && fileSrc ? (
+                <iframe
+                  title={previewMaterial.title}
+                  src={fileSrc}
+                  className="w-full h-[60vh] rounded-xl border border-slate-200 dark:border-slate-700 bg-white"
+                />
+              ) : (
+                <div className="p-8 rounded-xl bg-slate-50 dark:bg-[#19203E] text-center space-y-2">
+                  <FileText className="w-10 h-10 text-violet-500 mx-auto" />
+                  <p className="text-sm font-bold">{previewMaterial.fileName}</p>
+                  <p className="text-xs text-slate-500">
+                    Clique em "Baixar arquivo" abaixo para abrir este material no seu dispositivo.
+                  </p>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  onClick={() => handleDownloadMaterial(previewMaterial)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" /> Baixar arquivo
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setPreviewMaterial(null)}
+                    className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                  >
+                    Fechar
+                  </button>
+                  <button
+                    onClick={() => {
+                      const target = previewMaterial;
+                      setPreviewMaterial(null);
+                      setCompleteModalItem({
+                        targetKind: 'material',
+                        targetId: target.id,
+                        targetTitle: target.title,
+                        folderName: target.folder || 'Geral',
+                        teacherId: target.teacherId,
+                        existingTracking: trk,
+                      });
+                      setStudentNoteInput(trk?.studentNote || '');
+                    }}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    {trk?.status === 'completed' ? 'Já Realizado (Editar nota)' : 'Marcar como Realizado'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* STUDENT COMPLETE / NOTE MODAL */}
+      {completeModalItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] p-5 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="text-[11px] font-bold text-emerald-500 uppercase">Confirmar Conclusão</p>
+                <h3 className="font-display text-base font-bold mt-0.5">{completeModalItem.targetTitle}</h3>
+              </div>
+              <button
+                onClick={() => setCompleteModalItem(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="text-xs font-semibold block mb-1">
+                Comentário ou dúvida para o professor (opcional)
+              </label>
+              <textarea
+                rows={3}
+                value={studentNoteInput}
+                onChange={(e) => setStudentNoteInput(e.target.value)}
+                placeholder="Ex.: Concluí todos os exercícios e revisei o vocabulário."
+                className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+              />
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              {completeModalItem.existingTracking?.status === 'completed' && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await recordProgress({
+                      targetKind: completeModalItem.targetKind,
+                      targetId: completeModalItem.targetId,
+                      targetTitle: completeModalItem.targetTitle,
+                      folderName: completeModalItem.folderName,
+                      teacherId: completeModalItem.teacherId,
+                      status: 'in_progress',
+                      studentNote: studentNoteInput,
+                    });
+                    setCompleteModalItem(null);
+                  }}
+                  className="px-3.5 py-2 rounded-xl border border-sky-500/40 text-sky-500 text-xs font-semibold"
+                >
+                  Voltar p/ Iniciado
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setCompleteModalItem(null)}
+                className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={savingTrackingId === completeModalItem.targetId}
+                onClick={async () => {
+                  await recordProgress({
+                    targetKind: completeModalItem.targetKind,
+                    targetId: completeModalItem.targetId,
+                    targetTitle: completeModalItem.targetTitle,
+                    folderName: completeModalItem.folderName,
+                    teacherId: completeModalItem.teacherId,
+                    status: 'completed',
+                    studentNote: studentNoteInput,
+                  });
+                  setCompleteModalItem(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <CheckCircle2 className="w-4 h-4" /> Confirmar Finalizado
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -2,6 +2,9 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Check,
+  CheckCircle2,
+  Clock,
+  Code2,
   Copy,
   Download,
   Edit3,
@@ -18,9 +21,14 @@ import {
   FolderUp,
   History,
   Link2,
+  PlayCircle,
   Plus,
+  RefreshCw,
+  Save,
   Search,
   Send,
+  Share2,
+  StickyNote,
   Trash2,
   Upload,
   X,
@@ -33,32 +41,116 @@ import {
   createMaterialFolder,
   createResourceLink,
   dispatchMaterialAssignment,
+  resendMaterialTracking,
+  shareFolderWithRecipients,
   updateMaterial,
   updateMaterialFolder,
   updateResourceLink,
+  updateTeacherTrackingNotes,
   uploadFileToStorage,
 } from '../../services/firestoreService';
-import { MaterialFolderRecord, MaterialRecord, ResourceLink } from '../../types/lms';
-import { formatDateBR, sanitizeUrl } from '../../utils/security';
+import {
+  MaterialFolderRecord,
+  MaterialRecord,
+  MaterialTrackingRecord,
+  MaterialTrackingStatus,
+  ResourceLink,
+} from '../../types/lms';
+import {
+  buildWhatsAppUrl,
+  formatDateBR,
+  formatIsoShortBR,
+  normalizeEmail,
+  sanitizeHtmlForSandbox,
+  sanitizeUrl,
+} from '../../utils/security';
 
 interface Props {
   initialMode?: 'library' | 'send';
 }
 
 const ACCEPTED_EXT = '.pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.jpg,.jpeg,.png,.mp3,.mp4,.zip';
-const FILE_TYPES = ['PDF', 'DOCX', 'DOC', 'PPTX', 'PPT', 'XLSX', 'XLS', 'JPG', 'PNG', 'MP3', 'MP4', 'ZIP'];
+const FILE_TYPES = ['PDF', 'HTML', 'DOCX', 'DOC', 'PPTX', 'PPT', 'XLSX', 'XLS', 'JPG', 'PNG', 'MP3', 'MP4', 'ZIP'];
 const FOLDER_COLORS = ['#7c3aed', '#2563eb', '#059669', '#d97706', '#e11d48', '#0891b2'];
+
+const HTML_TEMPLATES: { label: string; title: string; html: string }[] = [
+  {
+    label: 'Guia de Aula',
+    title: 'Guia de Estudo — Present Perfect',
+    html: `<div style="max-width:760px;margin:0 auto;">
+  <span style="display:inline-block;padding:4px 12px;border-radius:999px;background:#ede9fe;color:#6d28d9;font-size:12px;font-weight:700;">GRAMÁTICA · B1</span>
+  <h1 style="margin:12px 0 8px;">Present Perfect — Guia Prático</h1>
+  <p style="color:#475569;">Use o <strong>Present Perfect</strong> (have/has + particípio) para conectar experiências passadas ao presente.</p>
+  <div class="card">
+    <h3>Estrutura</h3>
+    <ul>
+      <li><strong>Afirmativa:</strong> I have visited London twice.</li>
+      <li><strong>Negativa:</strong> She hasn't finished her homework yet.</li>
+      <li><strong>Interrogativa:</strong> Have you ever tried Thai food?</li>
+    </ul>
+  </div>
+  <div class="box">
+    <h3>Exercício Rápido</h3>
+    <ol>
+      <li>Complete: They ______ (live) here since 2021.</li>
+      <li>Crie 2 frases sobre experiências marcantes da sua vida.</li>
+    </ol>
+  </div>
+</div>`,
+  },
+  {
+    label: 'Tabela Vocabulário',
+    title: 'Vocabulário — Viagens e Aeroporto',
+    html: `<div style="max-width:760px;margin:0 auto;">
+  <h1>Vocabulário Essencial: Travel &amp; Airport</h1>
+  <p>Leia os termos em voz alta e pratique a tradução em contexto:</p>
+  <table>
+    <thead>
+      <tr><th>Expressão</th><th>Tradução</th><th>Exemplo</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Boarding pass</strong></td><td>Cartão de embarque</td><td>Keep your boarding pass ready at the gate.</td></tr>
+      <tr><td><strong>Carry-on luggage</strong></td><td>Bagagem de mão</td><td>My carry-on luggage fits overhead.</td></tr>
+      <tr><td><strong>Layover / Connection</strong></td><td>Conexão / Escala</td><td>We have a two-hour layover in Madrid.</td></tr>
+    </tbody>
+  </table>
+</div>`,
+  },
+  {
+    label: 'Checklist Tarefa',
+    title: 'Checklist Semanal de Estudos',
+    html: `<div style="max-width:760px;margin:0 auto;">
+  <h1>Checklist de Estudo da Semana</h1>
+  <div class="card">
+    <h3>Etapas obrigatórias</h3>
+    <p>☐ 1. Assistir ao vídeo principal e anotar 5 palavras novas.</p>
+    <p>☐ 2. Fazer a leitura em voz alta do diálogo (2 vezes).</p>
+    <p>☐ 3. Enviar um áudio curto respondendo às perguntas da aula.</p>
+  </div>
+  <p style="font-size:13px;color:#64748b;">Ao concluir todas as etapas, clique em <strong>Marcar como Realizado</strong> no seu painel!</p>
+</div>`,
+  },
+];
 
 export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) => {
   const { firebaseUser, profile, isSuperAdmin } = useAuth();
-  const { materials, materialAssignments, classes, students, folders: dbFolders, links } = useData();
+  const {
+    materials,
+    materialAssignments,
+    materialTrackings,
+    classes,
+    students,
+    folders: dbFolders,
+    links,
+  } = useData();
   const { notify, confirmAction } = useToast();
   const role = isSuperAdmin ? 'admin' : 'teacher';
+  const todayIso = new Date().toISOString().slice(0, 10);
 
-  const [mode, setMode] = useState<'library' | 'multi_links' | 'send'>(initialMode);
+  const [mode, setMode] = useState<'library' | 'html_creator' | 'multi_links' | 'send' | 'tracking'>(initialMode);
   const [search, setSearch] = useState('');
   const [filterFolder, setFilterFolder] = useState('all');
-  const [filterKind, setFilterKind] = useState<'all' | 'files' | 'links'>('all');
+  const [filterKind, setFilterKind] = useState<'all' | 'files' | 'html' | 'links'>('all');
   const [filterType, setFilterType] = useState('all');
   const [showArchived, setShowArchived] = useState(false);
 
@@ -74,6 +166,19 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
   const [folderModal, setFolderModal] = useState(false);
   const [editingFolder, setEditingFolder] = useState<MaterialFolderRecord | null>(null);
   const [folderForm, setFolderForm] = useState({ name: '', description: '', color: '#7c3aed' });
+
+  // HTML Material Creator state
+  const [editingHtmlId, setEditingHtmlId] = useState<string | null>(null);
+  const [htmlForm, setHtmlForm] = useState({
+    title: '',
+    folder: 'Geral',
+    category: 'Material HTML',
+    description: '',
+    classId: '',
+    sentDate: todayIso,
+    htmlContent: HTML_TEMPLATES[0].html,
+  });
+  const [savingHtml, setSavingHtml] = useState(false);
 
   // Multi-links batch builder state
   const [batchFolder, setBatchFolder] = useState('Geral');
@@ -106,21 +211,41 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
   });
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Send Material state
+  // Send / Share Folder or Material state
+  const [sendScope, setSendScope] = useState<'folder' | 'material'>('folder');
+  const [sendFolderName, setSendFolderName] = useState('Geral');
   const [sendMatId, setSendMatId] = useState('');
-  const [targetType, setTargetType] = useState<'class' | 'student' | 'students'>('class');
+  const [targetType, setTargetType] = useState<'class' | 'student' | 'students' | 'all_students'>('class');
   const [selectedClassId, setSelectedClassId] = useState('');
   const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
+  const [sendDate, setSendDate] = useState(todayIso);
   const [dueDate, setDueDate] = useState('');
+  const [sendTeacherNotes, setSendTeacherNotes] = useState('');
   const [sending, setSending] = useState(false);
 
+  // Teacher Progress Tracking state
+  const [trkSearch, setTrkSearch] = useState('');
+  const [trkStudentEmail, setTrkStudentEmail] = useState('all');
+  const [trkFolder, setTrkFolder] = useState('all');
+  const [trkStatus, setTrkStatus] = useState<'all' | MaterialTrackingStatus>('all');
+  const [noteModalTracking, setNoteModalTracking] = useState<MaterialTrackingRecord | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [noteStatusDraft, setNoteStatusDraft] = useState<MaterialTrackingStatus>('pending');
+  const [resendModalTracking, setResendModalTracking] = useState<MaterialTrackingRecord | null>(null);
+  const [resendDueDate, setResendDueDate] = useState('');
+  const [resendResetStatus, setResendResetStatus] = useState(true);
+  const [resendNote, setResendNote] = useState('');
+  const [savingTrackingAction, setSavingTrackingAction] = useState(false);
+
   const activeClasses = useMemo(() => classes.filter((c) => !c.deleted && c.status === 'active'), [classes]);
-  const activeStudents = useMemo(() => students.filter((s) => !s.deleted), [students]);
+  const activeStudents = useMemo(
+    () => students.filter((s) => !s.deleted).sort((a, b) => a.fullName.localeCompare(b.fullName, 'pt-BR')),
+    [students]
+  );
   const activeDbFolders = useMemo(() => dbFolders.filter((f) => !f.deleted), [dbFolders]);
   const activeMaterialsAll = useMemo(() => materials.filter((m) => !m.deleted), [materials]);
   const activeLinksAll = useMemo(() => links.filter((l) => !l.deleted), [links]);
 
-  // Unified folder list combining persisted Firestore folders + any folder names used on files/links
   const allFolderNames = useMemo(() => {
     const set = new Set<string>(['Geral']);
     activeDbFolders.forEach((f) => f.name && set.add(f.name));
@@ -136,6 +261,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
       const linkCount = activeLinksAll.filter(
         (l) => l.status === 'active' && (l.folder || l.collectionName || 'Geral') === name
       ).length;
+      const sharedCount = dbRec?.sharedStudentEmails?.length || 0;
       return {
         name,
         dbRec,
@@ -144,6 +270,9 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
         total: fileCount + linkCount,
         fileCount,
         linkCount,
+        sharedCount,
+        sentDate: dbRec?.sentDate || '',
+        dueDate: dbRec?.dueDate || '',
       };
     });
   }, [allFolderNames, activeDbFolders, activeMaterialsAll, activeLinksAll]);
@@ -153,6 +282,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
     const q = search.trim().toLowerCase();
     return activeMaterialsAll
       .filter((m) => (showArchived ? m.status === 'archived' : m.status === 'active'))
+      .filter((m) => (filterKind === 'html' ? m.fileType.toUpperCase() === 'HTML' : true))
       .filter((m) => (filterFolder === 'all' ? true : m.folder === filterFolder))
       .filter((m) => (filterType === 'all' ? true : m.fileType.toUpperCase() === filterType))
       .filter(
@@ -165,7 +295,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
   }, [activeMaterialsAll, filterKind, search, filterFolder, filterType, showArchived]);
 
   const filteredLinks = useMemo(() => {
-    if (filterKind === 'files' || filterType !== 'all') return [];
+    if (filterKind === 'files' || filterKind === 'html' || filterType !== 'all') return [];
     const q = search.trim().toLowerCase();
     return activeLinksAll
       .filter((l) => (showArchived ? l.status === 'archived' : l.status === 'active'))
@@ -180,6 +310,32 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
       );
   }, [activeLinksAll, filterKind, filterType, search, filterFolder, showArchived]);
 
+  // Tracking KPIs & filtered list
+  const trackingStats = useMemo(() => {
+    const pending = materialTrackings.filter((t) => t.status === 'pending').length;
+    const inProgress = materialTrackings.filter((t) => t.status === 'in_progress').length;
+    const completed = materialTrackings.filter((t) => t.status === 'completed').length;
+    return { pending, inProgress, completed, total: materialTrackings.length };
+  }, [materialTrackings]);
+
+  const filteredTrackings = useMemo(() => {
+    const q = trkSearch.trim().toLowerCase();
+    return materialTrackings
+      .filter((t) => (trkStudentEmail === 'all' ? true : normalizeEmail(t.studentEmail) === normalizeEmail(trkStudentEmail)))
+      .filter((t) => (trkFolder === 'all' ? true : (t.folderName || 'Geral') === trkFolder))
+      .filter((t) => (trkStatus === 'all' ? true : t.status === trkStatus))
+      .filter(
+        (t) =>
+          !q ||
+          t.targetTitle.toLowerCase().includes(q) ||
+          (t.studentName || '').toLowerCase().includes(q) ||
+          t.studentEmail.toLowerCase().includes(q) ||
+          (t.folderName || '').toLowerCase().includes(q) ||
+          (t.teacherNotes || '').toLowerCase().includes(q)
+      )
+      .sort((a, b) => (b.sentDate || '').localeCompare(a.sentDate || ''));
+  }, [materialTrackings, trkSearch, trkStudentEmail, trkFolder, trkStatus]);
+
   // ==================== FOLDER CRUD ====================
   const handleSaveFolder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -188,13 +344,16 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
     try {
       if (editingFolder) {
         const oldName = editingFolder.name;
-        await updateMaterialFolder(editingFolder.id, {
-          name: trimmed,
-          description: folderForm.description,
-          color: folderForm.color,
-        }, role);
+        await updateMaterialFolder(
+          editingFolder.id,
+          {
+            name: trimmed,
+            description: folderForm.description,
+            color: folderForm.color,
+          },
+          role
+        );
 
-        // Propagate renamed folder to matching materials and links
         if (oldName !== trimmed) {
           for (const m of activeMaterialsAll.filter((x) => x.folder === oldName)) {
             await updateMaterial(m.id, { folder: trimmed }, role);
@@ -206,13 +365,19 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
         }
         notify('success', 'Pasta atualizada', `Todos os itens foram sincronizados para "${trimmed}".`);
       } else {
-        await createMaterialFolder(firebaseUser.uid, {
-          name: trimmed,
-          description: folderForm.description,
-          color: folderForm.color,
-        }, role);
+        await createMaterialFolder(
+          firebaseUser.uid,
+          {
+            name: trimmed,
+            description: folderForm.description,
+            color: folderForm.color,
+          },
+          role
+        );
         setUploadFolder(trimmed);
         setBatchFolder(trimmed);
+        setHtmlForm((prev) => ({ ...prev, folder: trimmed }));
+        setSendFolderName(trimmed);
         notify('success', 'Pasta criada', trimmed);
       }
       setFolderModal(false);
@@ -239,6 +404,87 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
     await updateMaterialFolder(dbRec.id, { deleted: true }, role);
     if (filterFolder === dbRec.name) setFilterFolder('all');
     notify('success', 'Pasta movida para a Lixeira');
+  };
+
+  // ==================== HTML MATERIAL CREATOR ====================
+  const handleSaveHtmlMaterial = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!firebaseUser || !htmlForm.title.trim() || !htmlForm.htmlContent.trim()) {
+      notify('error', 'Preencha o título e o conteúdo HTML.');
+      return;
+    }
+    const targetCls = activeClasses.find((c) => c.id === htmlForm.classId);
+    const safeSlug =
+      htmlForm.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_|_$/g, '')
+        .slice(0, 48) || 'material_html';
+    const sanitized = sanitizeHtmlForSandbox(htmlForm.htmlContent);
+
+    setSavingHtml(true);
+    try {
+      if (editingHtmlId) {
+        const existing = activeMaterialsAll.find((m) => m.id === editingHtmlId);
+        const mergedEmails = targetCls
+          ? Array.from(new Set([...(existing?.studentEmails || []), ...(targetCls.studentEmails || [])]))
+          : existing?.studentEmails || [];
+        const mergedClasses = targetCls
+          ? Array.from(new Set([...(existing?.assignedClassIds || []), targetCls.id]))
+          : existing?.assignedClassIds || [];
+        await updateMaterial(
+          editingHtmlId,
+          {
+            title: htmlForm.title.trim(),
+            description: htmlForm.description.trim() || 'Material interativo em HTML.',
+            fileName: `${safeSlug}.html`,
+            fileType: 'HTML',
+            fileSizeKb: Math.max(1, Math.round(new Blob([sanitized]).size / 1024)),
+            folder: htmlForm.folder.trim() || 'Geral',
+            category: htmlForm.category.trim() || 'Material HTML',
+            htmlContent: sanitized,
+            sentDate: htmlForm.sentDate || todayIso,
+            version: (existing?.version || 1) + 1,
+            assignedClassIds: mergedClasses,
+            studentEmails: mergedEmails,
+          },
+          role
+        );
+        notify('success', 'Material HTML atualizado com sucesso');
+      } else {
+        await createMaterial(
+          firebaseUser.uid,
+          {
+            title: htmlForm.title.trim(),
+            description: htmlForm.description.trim() || 'Material pedagógico criado em HTML.',
+            fileName: `${safeSlug}.html`,
+            fileType: 'HTML',
+            fileSizeKb: Math.max(1, Math.round(new Blob([sanitized]).size / 1024)),
+            folder: htmlForm.folder.trim() || 'Geral',
+            category: htmlForm.category.trim() || 'Material HTML',
+            version: 1,
+            storageUrl: '',
+            inlinePreview: '',
+            htmlContent: sanitized,
+            sentDate: htmlForm.sentDate || todayIso,
+            accessLevel: 'class',
+            assignedClassIds: targetCls ? [targetCls.id] : [],
+            assignedStudentIds: targetCls ? targetCls.studentIds || [] : [],
+            studentEmails: targetCls ? targetCls.studentEmails || [] : [],
+            status: 'active',
+          },
+          role
+        );
+        notify('success', 'Material HTML criado e salvo na pasta!', htmlForm.folder);
+      }
+      setEditingHtmlId(null);
+      setFilterFolder(htmlForm.folder);
+      setMode('library');
+    } catch {
+      notify('error', 'Erro ao salvar material HTML');
+    } finally {
+      setSavingHtml(false);
+    }
   };
 
   // ==================== FILE UPLOAD ====================
@@ -272,6 +518,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
             version: 1,
             storageUrl,
             inlinePreview,
+            sentDate: todayIso,
             accessLevel: uploadAccess,
             assignedClassIds: targetCls ? [targetCls.id] : [],
             assignedStudentIds: targetCls ? targetCls.studentIds || [] : [],
@@ -307,7 +554,6 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
 
     const parsed: { title: string; url: string; category: string; description: string }[] = [];
     for (const line of lines) {
-      // Support "Title | https://..." or plain "https://..."
       const parts = line.split('|').map((p) => p.trim());
       if (parts.length >= 2 && /^https?:\/\//i.test(parts[1])) {
         parsed.push({ title: parts[0], url: parts[1], category: 'Geral', description: '' });
@@ -410,6 +656,8 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
         version: 1,
         storageUrl: m.storageUrl,
         inlinePreview: m.inlinePreview,
+        htmlContent: m.htmlContent,
+        sentDate: todayIso,
         accessLevel: m.accessLevel,
         assignedClassIds: [],
         assignedStudentIds: [],
@@ -514,6 +762,19 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
   };
 
   const handleDownload = (m: MaterialRecord) => {
+    if (m.htmlContent) {
+      const blob = new Blob([sanitizeHtmlForSandbox(m.htmlContent)], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = m.fileName.endsWith('.html') ? m.fileName : `${m.title.replace(/\s+/g, '_')}.html`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      notify('info', 'Arquivo HTML baixado', m.fileName);
+      return;
+    }
     const src = m.storageUrl || m.inlinePreview;
     if (src) {
       const a = document.createElement('a');
@@ -539,69 +800,189 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
     notify('info', 'Download iniciado', m.fileName);
   };
 
-  const handleSendMaterial = async (e: React.FormEvent) => {
+  // ==================== SHARE FOLDER OR SEND SINGLE MATERIAL ====================
+  const handleSendOrShare = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!firebaseUser) return;
-    const mat = materials.find((m) => m.id === sendMatId);
-    if (!mat) {
-      notify('error', 'Selecione um material para enviar');
-      return;
-    }
 
-    let emails: string[] = [];
+    let recipients: Array<{ id?: string; fullName: string; email: string }> = [];
     let targetName = '';
     let classIdsToAppend: string[] = [];
-    let studentIdsToAppend: string[] = [];
 
-    if (targetType === 'class') {
+    if (targetType === 'all_students') {
+      recipients = activeStudents.map((s) => ({
+        id: s.id,
+        fullName: s.fullName,
+        email: s.studentEmail || s.email,
+      }));
+      targetName = `Todos os alunos (${recipients.length})`;
+    } else if (targetType === 'class') {
       const cls = activeClasses.find((c) => c.id === selectedClassId);
       if (!cls) {
         notify('error', 'Selecione uma turma');
         return;
       }
-      emails = cls.studentEmails || [];
+      const clsStudents = activeStudents.filter(
+        (s) =>
+          (cls.studentIds || []).includes(s.id) ||
+          (s.classIds || []).includes(cls.id) ||
+          (cls.studentEmails || []).map(normalizeEmail).includes(normalizeEmail(s.studentEmail || s.email))
+      );
+      recipients =
+        clsStudents.length > 0
+          ? clsStudents.map((s) => ({ id: s.id, fullName: s.fullName, email: s.studentEmail || s.email }))
+          : (cls.studentEmails || []).map((em) => ({ id: '', fullName: em.split('@')[0], email: em }));
       targetName = `Turma ${cls.name}`;
       classIdsToAppend = [cls.id];
-      studentIdsToAppend = cls.studentIds || [];
     } else {
       const picked = activeStudents.filter((s) => selectedStudentIds.includes(s.id));
       if (picked.length === 0) {
         notify('error', 'Selecione ao menos um aluno');
         return;
       }
-      emails = picked.map((s) => s.studentEmail);
+      recipients = picked.map((s) => ({ id: s.id, fullName: s.fullName, email: s.studentEmail || s.email }));
       targetName = picked.length === 1 ? picked[0].fullName : `${picked.length} alunos selecionados`;
-      studentIdsToAppend = picked.map((s) => s.id);
+    }
+
+    if (recipients.length === 0) {
+      notify('error', 'Nenhum destinatário com e-mail encontrado.');
+      return;
     }
 
     setSending(true);
     try {
-      await dispatchMaterialAssignment(
-        firebaseUser.uid,
-        {
-          senderName: profile?.displayName || 'Teacher',
-          material: mat,
-          targetType,
-          targetName,
-          studentEmails: emails,
-          classIdsToAppend,
-          studentIdsToAppend,
-          dueDate,
-        },
-        role
-      );
-      notify('success', 'Material enviado com sucesso', `Entregue para ${targetName} com notificação automática.`);
-      setSelectedStudentIds([]);
-      setDueDate('');
+      if (sendScope === 'folder') {
+        const fName = sendFolderName.trim() || 'Geral';
+        let dbFolder = activeDbFolders.find((f) => f.name.toLowerCase() === fName.toLowerCase());
+        if (!dbFolder) {
+          const newId = await createMaterialFolder(
+            firebaseUser.uid,
+            {
+              name: fName,
+              description: `Pasta compartilhada com ${targetName}.`,
+              color: '#7c3aed',
+            },
+            role
+          );
+          dbFolder = {
+            id: newId,
+            teacherId: firebaseUser.uid,
+            name: fName,
+            description: `Pasta compartilhada com ${targetName}.`,
+            color: '#7c3aed',
+            deleted: false,
+          };
+        }
+        const folderMaterials = activeMaterialsAll.filter((m) => m.status === 'active' && m.folder === fName);
+        const folderLinks = activeLinksAll.filter(
+          (l) => l.status === 'active' && (l.folder || l.collectionName || 'Geral') === fName
+        );
+
+        await shareFolderWithRecipients(
+          firebaseUser.uid,
+          {
+            senderName: profile?.displayName || 'Teacher',
+            folder: dbFolder,
+            folderMaterials,
+            folderLinks,
+            recipients,
+            classIdsToAppend,
+            className: targetType === 'class' ? targetName : '',
+            sentDate: sendDate || todayIso,
+            dueDate,
+            teacherNotes: sendTeacherNotes,
+            existingTrackings: materialTrackings,
+          },
+          role
+        );
+        notify(
+          'success',
+          `Pasta "${fName}" compartilhada com sucesso!`,
+          `${folderMaterials.length} material(is) e ${folderLinks.length} link(s) liberados no painel de ${targetName} com rastreamento ativo.`
+        );
+        setSelectedStudentIds([]);
+        setSendTeacherNotes('');
+        setMode('tracking');
+      } else {
+        const mat = materials.find((m) => m.id === sendMatId);
+        if (!mat) {
+          notify('error', 'Selecione um material para enviar');
+          setSending(false);
+          return;
+        }
+        await dispatchMaterialAssignment(
+          firebaseUser.uid,
+          {
+            senderName: profile?.displayName || 'Teacher',
+            material: mat,
+            targetType: targetType === 'all_students' ? 'students' : targetType,
+            targetName,
+            studentEmails: recipients.map((r) => r.email),
+            recipients,
+            classIdsToAppend,
+            studentIdsToAppend: recipients.map((r) => r.id).filter(Boolean) as string[],
+            sentDate: sendDate || todayIso,
+            dueDate,
+            teacherNotes: sendTeacherNotes,
+            existingTrackings: materialTrackings,
+          },
+          role
+        );
+        notify('success', 'Material enviado com rastreamento ativo', `Entregue para ${targetName}.`);
+        setSelectedStudentIds([]);
+        setSendTeacherNotes('');
+        setMode('tracking');
+      }
     } catch {
-      notify('error', 'Falha ao enviar material');
+      notify('error', 'Falha ao enviar / compartilhar');
     } finally {
       setSending(false);
     }
   };
 
+  // ==================== TRACKING TEACHER ACTIONS ====================
+  const handleSaveTrackingNotes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!noteModalTracking) return;
+    setSavingTrackingAction(true);
+    try {
+      await updateTeacherTrackingNotes(noteModalTracking.id, noteDraft, noteStatusDraft, role);
+      notify('success', 'Anotações e status salvos');
+      setNoteModalTracking(null);
+    } catch {
+      notify('error', 'Erro ao salvar anotações');
+    } finally {
+      setSavingTrackingAction(false);
+    }
+  };
+
+  const handleConfirmResend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resendModalTracking) return;
+    setSavingTrackingAction(true);
+    try {
+      await resendMaterialTracking(
+        resendModalTracking,
+        profile?.displayName || 'Professor',
+        {
+          dueDate: resendDueDate,
+          resetToPending: resendResetStatus,
+          note: resendNote,
+        },
+        role
+      );
+      notify('success', 'Reenviado com sucesso', 'O aluno foi notificado no portal.');
+      setResendModalTracking(null);
+    } catch {
+      notify('error', 'Erro ao reenviar');
+    } finally {
+      setSavingTrackingAction(false);
+    }
+  };
+
   const getFileIcon = (type: string) => {
     const t = type.toUpperCase();
+    if (t === 'HTML') return <Code2 className="w-5 h-5 text-fuchsia-500" />;
     if (['JPG', 'PNG'].includes(t)) return <FileImage className="w-5 h-5 text-sky-500" />;
     if (t === 'MP3') return <FileAudio className="w-5 h-5 text-amber-500" />;
     if (t === 'MP4') return <FileVideo className="w-5 h-5 text-rose-500" />;
@@ -610,19 +991,47 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
     return <File className="w-5 h-5 text-blue-500" />;
   };
 
+  const renderTrackingStatusBadge = (status: MaterialTrackingStatus) => {
+    if (status === 'completed') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-500 text-xs font-bold">
+          <CheckCircle2 className="w-3.5 h-3.5" /> Finalizado
+        </span>
+      );
+    }
+    if (status === 'in_progress') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/15 text-sky-500 text-xs font-bold">
+          <PlayCircle className="w-3.5 h-3.5" /> Iniciado / Abriu
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-500 text-xs font-bold">
+        <Clock className="w-3.5 h-3.5" /> Pendente
+      </span>
+    );
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold">
-            {mode === 'send'
-              ? 'Enviar Material'
+            {mode === 'html_creator'
+              ? editingHtmlId
+                ? 'Editar Material HTML'
+                : 'Criar Material HTML Interativo'
               : mode === 'multi_links'
                 ? 'Inserir Links Múltiplos'
-                : 'Central de Materiais & Links'}
+                : mode === 'send'
+                  ? 'Compartilhar Pasta ou Enviar Material'
+                  : mode === 'tracking'
+                    ? 'Acompanhamento de Pastas & Materiais'
+                    : 'Central de Materiais, HTML & Pastas'}
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Crie pastas, faça upload múltiplo, insira vários links de uma vez, edite, atribua a turmas e remova quando precisar.
+            Crie páginas HTML, adicione múltiplos links, compartilhe pastas inteiras com data de envio e acompanhe quem abriu ou finalizou.
           </p>
         </div>
 
@@ -634,6 +1043,17 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
             }`}
           >
             Biblioteca ({activeMaterialsAll.length + activeLinksAll.length})
+          </button>
+          <button
+            onClick={() => {
+              setEditingHtmlId(null);
+              setMode('html_creator');
+            }}
+            className={`px-3 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 ${
+              mode === 'html_creator' ? 'bg-fuchsia-600 text-white' : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <Code2 className="w-3.5 h-3.5" /> Criar HTML
           </button>
           <button
             onClick={() => setMode('multi_links')}
@@ -649,7 +1069,15 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
               mode === 'send' ? 'bg-violet-600 text-white' : 'text-slate-600 dark:text-slate-300'
             }`}
           >
-            <Send className="w-3.5 h-3.5" /> Enviar ({materialAssignments.length})
+            <Share2 className="w-3.5 h-3.5" /> Compartilhar Pasta
+          </button>
+          <button
+            onClick={() => setMode('tracking')}
+            className={`px-3 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 ${
+              mode === 'tracking' ? 'bg-emerald-600 text-white' : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" /> Acompanhamento ({trackingStats.total})
           </button>
         </div>
       </div>
@@ -657,7 +1085,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
       {/* ==================== LIBRARY MODE ==================== */}
       {mode === 'library' && (
         <>
-          {/* Folders Management Bar */}
+          {/* Folders Management Bar with Direct Share Button */}
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
@@ -703,6 +1131,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                         setFilterFolder(fc.name);
                         setUploadFolder(fc.name);
                         setBatchFolder(fc.name);
+                        setHtmlForm((prev) => ({ ...prev, folder: fc.name }));
                       }}
                       className="inline-flex items-center gap-2"
                     >
@@ -714,34 +1143,56 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                       <span className={`text-[10px] tabular-nums ${active ? 'text-violet-100' : 'text-slate-400'}`}>
                         ({fc.total})
                       </span>
+                      {fc.sharedCount > 0 && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                            active ? 'bg-white/20 text-white' : 'bg-emerald-500/15 text-emerald-500'
+                          }`}
+                        >
+                          {fc.sharedCount} aluno(s)
+                        </span>
+                      )}
                     </button>
 
-                    {fc.dbRec && (
-                      <div className="flex items-center gap-0.5 ml-1 pl-1 border-l border-current/20">
-                        <button
-                          onClick={() => {
-                            setEditingFolder(fc.dbRec);
-                            setFolderForm({
-                              name: fc.dbRec!.name,
-                              description: fc.dbRec!.description || '',
-                              color: fc.dbRec!.color || '#7c3aed',
-                            });
-                            setFolderModal(true);
-                          }}
-                          className="p-1 rounded hover:bg-black/15"
-                          title="Renomear / editar pasta"
-                        >
-                          <Edit3 className="w-3 h-3" />
-                        </button>
-                        <button
-                          onClick={() => handleDeleteFolder(fc.dbRec!)}
-                          className="p-1 rounded hover:bg-black/15"
-                          title="Remover pasta"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
-                    )}
+                    <div className="flex items-center gap-0.5 ml-1 pl-1 border-l border-current/20">
+                      <button
+                        onClick={() => {
+                          setSendScope('folder');
+                          setSendFolderName(fc.name);
+                          setMode('send');
+                        }}
+                        className="p-1 rounded hover:bg-black/15"
+                        title="Compartilhar somente esta pasta com alunos/turma"
+                      >
+                        <Share2 className="w-3 h-3" />
+                      </button>
+                      {fc.dbRec && (
+                        <>
+                          <button
+                            onClick={() => {
+                              setEditingFolder(fc.dbRec);
+                              setFolderForm({
+                                name: fc.dbRec!.name,
+                                description: fc.dbRec!.description || '',
+                                color: fc.dbRec!.color || '#7c3aed',
+                              });
+                              setFolderModal(true);
+                            }}
+                            className="p-1 rounded hover:bg-black/15"
+                            title="Renomear / editar pasta"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                          </button>
+                          <button
+                            onClick={() => handleDeleteFolder(fc.dbRec!)}
+                            className="p-1 rounded hover:bg-black/15"
+                            title="Remover pasta"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -757,7 +1208,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
               <div>
                 <p className="text-sm font-bold">Upload múltiplo de arquivos pedagógicos</p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Suporta PDF, DOCX, DOC, PPTX, PPT, XLSX, XLS, JPG, PNG, MP3, MP4 e ZIP.
+                  Suporta PDF, DOCX, DOC, PPTX, PPT, XLSX, XLS, JPG, PNG, MP3, MP4 e ZIP — ou crie páginas em HTML acima.
                 </p>
               </div>
             </div>
@@ -831,7 +1282,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Buscar arquivo ou link..."
+                  placeholder="Buscar arquivo, HTML ou link..."
                   className="w-full pl-9 pr-3 py-2 text-sm rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-800"
                 />
               </div>
@@ -840,6 +1291,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                 {[
                   { k: 'all', l: 'Todos' },
                   { k: 'files', l: 'Arquivos' },
+                  { k: 'html', l: 'HTML' },
                   { k: 'links', l: 'Links' },
                 ].map((opt) => (
                   <button
@@ -874,116 +1326,140 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
             </button>
           </div>
 
-          {/* Unified Grid: Files + Links */}
+          {/* Unified Grid: Files + HTML + Links */}
           {filteredMaterials.length === 0 && filteredLinks.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-12 text-center text-sm text-slate-500">
-              Nenhum arquivo ou link encontrado nesta pasta. Faça upload acima ou clique em "Links Múltiplos".
+              Nenhum material encontrado nesta pasta. Faça upload, clique em "Criar HTML" ou em "Links Múltiplos".
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {/* File Cards */}
-              {filteredMaterials.map((m) => (
-                <div
-                  key={`file-${m.id}`}
-                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 flex flex-col justify-between gap-3"
-                >
-                  <div>
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-[#1B2242] flex items-center justify-center shrink-0">
-                          {getFileIcon(m.fileType)}
+              {filteredMaterials.map((m) => {
+                const isHtml = m.fileType.toUpperCase() === 'HTML';
+                return (
+                  <div
+                    key={`file-${m.id}`}
+                    className={`rounded-2xl border ${
+                      isHtml ? 'border-fuchsia-500/30' : 'border-slate-200 dark:border-slate-800'
+                    } bg-white dark:bg-[#131830] p-4 flex flex-col justify-between gap-3`}
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                            isHtml ? 'bg-fuchsia-500/15' : 'bg-slate-100 dark:bg-[#1B2242]'
+                          }`}>
+                            {getFileIcon(m.fileType)}
+                          </div>
+                          <div className="min-w-0">
+                            <h3 className="text-sm font-bold truncate">{m.title}</h3>
+                            <p className="text-xs text-slate-500 truncate">
+                              {m.fileName} · {m.fileSizeKb} KB · v{m.version}
+                            </p>
+                          </div>
                         </div>
-                        <div className="min-w-0">
-                          <h3 className="text-sm font-bold truncate">{m.title}</h3>
-                          <p className="text-xs text-slate-500 truncate">
-                            {m.fileName} · {m.fileSizeKb} KB · v{m.version}
-                          </p>
-                        </div>
+                        <span className={`text-[11px] font-bold shrink-0 ${isHtml ? 'text-fuchsia-500' : 'text-violet-500'}`}>
+                          {m.fileType}
+                        </span>
                       </div>
-                      <span className="text-[11px] font-bold text-violet-500 shrink-0">{m.fileType}</span>
+
+                      <p className="text-xs text-slate-600 dark:text-slate-300 mt-2.5 line-clamp-2">
+                        {m.description || 'Sem descrição.'}
+                      </p>
+                      <p className="text-[11px] text-slate-500 mt-2 flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1"><Folder className="w-3.5 h-3.5" /> {m.folder}</span>
+                        <span>· {m.category}</span>
+                        <span>· {(m.studentEmails || []).length} aluno(s)</span>
+                      </p>
                     </div>
 
-                    <p className="text-xs text-slate-600 dark:text-slate-300 mt-2.5 line-clamp-2">
-                      {m.description || 'Sem descrição.'}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-2 flex items-center gap-2">
-                      <Folder className="w-3.5 h-3.5" /> {m.folder} · {m.category} · {(m.assignedClassIds || []).length} turma(s)
-                    </p>
-                  </div>
-
-                  <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-1">
-                    <div className="flex items-center gap-1">
-                      <button onClick={() => setPreviewItem(m)} className="p-1.5 rounded-lg text-slate-400 hover:text-violet-500" title="Visualizar">
-                        <Eye className="w-4 h-4" />
-                      </button>
-                      <button onClick={() => handleDownload(m)} className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-500" title="Download">
-                        <Download className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => {
-                          setSendMatId(m.id);
-                          setMode('send');
-                        }}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-blue-500"
-                        title="Enviar para aluno ou turma"
-                      >
-                        <Send className="w-4 h-4" />
-                      </button>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <button onClick={() => handleNewVersion(m)} className="p-1.5 rounded-lg text-slate-400 hover:text-amber-500" title="Nova versão">
-                        <History className="w-4 h-4" />
-                      </button>
-                      <button onClick={() => handleDuplicate(m)} className="p-1.5 rounded-lg text-slate-400 hover:text-sky-500" title="Duplicar">
-                        <Copy className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => {
-                          setEditing(m);
-                          setEditTitle(m.title);
-                          setEditDesc(m.description || '');
-                          setEditFolder(m.folder);
-                          setEditCategory(m.category || 'Apostila');
-                          setEditClassIds(m.assignedClassIds || []);
-                        }}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-blue-500"
-                        title="Editar"
-                      >
-                        <Edit3 className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() =>
-                          updateMaterial(m.id, { status: m.status === 'active' ? 'archived' : 'active' }, role)
-                        }
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-amber-500"
-                        title="Arquivar / Desarquivar"
-                      >
-                        <Archive className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={async () => {
-                          const ok = await confirmAction({
-                            title: 'Mover material para Lixeira?',
-                            message: `"${m.title}" poderá ser restaurado na Lixeira.`,
-                            confirmLabel: 'Mover',
-                            danger: true,
-                          });
-                          if (ok) {
-                            await updateMaterial(m.id, { deleted: true }, role);
-                            notify('success', 'Material movido para a Lixeira');
+                    <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-1">
+                        <button onClick={() => setPreviewItem(m)} className="p-1.5 rounded-lg text-slate-400 hover:text-violet-500" title="Visualizar">
+                          <Eye className="w-4 h-4" />
+                        </button>
+                        <button onClick={() => handleDownload(m)} className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-500" title="Download">
+                          <Download className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => {
+                            setSendScope('material');
+                            setSendMatId(m.id);
+                            setMode('send');
+                          }}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-blue-500"
+                          title="Enviar para aluno ou turma"
+                        >
+                          <Send className="w-4 h-4" />
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button onClick={() => handleNewVersion(m)} className="p-1.5 rounded-lg text-slate-400 hover:text-amber-500" title="Nova versão">
+                          <History className="w-4 h-4" />
+                        </button>
+                        <button onClick={() => handleDuplicate(m)} className="p-1.5 rounded-lg text-slate-400 hover:text-sky-500" title="Duplicar">
+                          <Copy className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => {
+                            if (isHtml) {
+                              setEditingHtmlId(m.id);
+                              setHtmlForm({
+                                title: m.title,
+                                folder: m.folder || 'Geral',
+                                category: m.category || 'Material HTML',
+                                description: m.description || '',
+                                classId: m.assignedClassIds?.[0] || '',
+                                sentDate: m.sentDate || todayIso,
+                                htmlContent: m.htmlContent || '',
+                              });
+                              setMode('html_creator');
+                            } else {
+                              setEditing(m);
+                              setEditTitle(m.title);
+                              setEditDesc(m.description || '');
+                              setEditFolder(m.folder);
+                              setEditCategory(m.category || 'Apostila');
+                              setEditClassIds(m.assignedClassIds || []);
+                            }
+                          }}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-blue-500"
+                          title="Editar"
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() =>
+                            updateMaterial(m.id, { status: m.status === 'active' ? 'archived' : 'active' }, role)
                           }
-                        }}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500"
-                        title="Remover"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-amber-500"
+                          title="Arquivar / Desarquivar"
+                        >
+                          <Archive className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={async () => {
+                            const ok = await confirmAction({
+                              title: 'Mover material para Lixeira?',
+                              message: `"${m.title}" poderá ser restaurado na Lixeira.`,
+                              confirmLabel: 'Mover',
+                              danger: true,
+                            });
+                            if (ok) {
+                              await updateMaterial(m.id, { deleted: true }, role);
+                              notify('success', 'Material movido para a Lixeira');
+                            }
+                          }}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500"
+                          title="Remover"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
 
-              {/* Link Cards */}
               {filteredLinks.map((lnk) => (
                 <div
                   key={`link-${lnk.id}`}
@@ -1093,6 +1569,150 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
         </>
       )}
 
+      {/* ==================== HTML MATERIAL CREATOR MODE ==================== */}
+      {mode === 'html_creator' && (
+        <form
+          onSubmit={handleSaveHtmlMaterial}
+          className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-6 space-y-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-bold flex items-center gap-2">
+                <Code2 className="w-5 h-5 text-fuchsia-500" />
+                {editingHtmlId ? 'Editando Material HTML' : 'Criador de Material em HTML com Preview Seguro'}
+              </h2>
+              <p className="text-xs text-slate-500">
+                Cole ou edite seu código HTML (tabelas, cartões, exercícios formatados). O preview abaixo exibe exatamente como o aluno verá.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-slate-500">Modelos prontos:</span>
+              {HTML_TEMPLATES.map((tpl) => (
+                <button
+                  type="button"
+                  key={tpl.label}
+                  onClick={() =>
+                    setHtmlForm((prev) => ({
+                      ...prev,
+                      title: prev.title || tpl.title,
+                      htmlContent: tpl.html,
+                    }))
+                  }
+                  className="px-2.5 py-1 rounded-lg bg-fuchsia-500/15 text-fuchsia-500 hover:bg-fuchsia-500/25 text-xs font-semibold"
+                >
+                  {tpl.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <div className="md:col-span-2">
+              <label className="text-xs font-semibold block mb-1">Título do Material HTML *</label>
+              <input
+                required
+                type="text"
+                value={htmlForm.title}
+                onChange={(e) => setHtmlForm({ ...htmlForm, title: e.target.value })}
+                placeholder="Ex: Guia Interativo — Present Perfect (B1)"
+                className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold block mb-1">Salvar na Pasta</label>
+              <select
+                value={htmlForm.folder}
+                onChange={(e) => setHtmlForm({ ...htmlForm, folder: e.target.value })}
+                className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+              >
+                {allFolderNames.map((f) => (
+                  <option key={f} value={f}>{f}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="text-xs font-semibold block mb-1">Atribuir à Turma (opcional)</label>
+              <select
+                value={htmlForm.classId}
+                onChange={(e) => setHtmlForm({ ...htmlForm, classId: e.target.value })}
+                className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+              >
+                <option value="">Somente pasta</option>
+                {activeClasses.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="md:col-span-2">
+              <label className="text-xs font-semibold block mb-1">Descrição curta</label>
+              <input
+                type="text"
+                value={htmlForm.description}
+                onChange={(e) => setHtmlForm({ ...htmlForm, description: e.target.value })}
+                placeholder="Instruções de leitura ou objetivo do material..."
+                className="w-full px-3 py-2 text-xs rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold block mb-1">Data de publicação</label>
+              <input
+                type="date"
+                value={htmlForm.sentDate}
+                onChange={(e) => setHtmlForm({ ...htmlForm, sentDate: e.target.value })}
+                className="w-full px-3 py-2 text-xs rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold block">Código HTML *</label>
+              <textarea
+                required
+                rows={15}
+                value={htmlForm.htmlContent}
+                onChange={(e) => setHtmlForm({ ...htmlForm, htmlContent: e.target.value })}
+                placeholder="<h1>Título da Aula</h1><p>Conteúdo formatado...</p>"
+                className="w-full p-3 text-xs font-mono rounded-xl bg-slate-950 text-emerald-300 border border-slate-700 focus:outline-none focus:ring-2 focus:ring-fuchsia-500"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold block">Pré-visualização em Tempo Real (Isolada e Segura)</label>
+              <iframe
+                sandbox=""
+                title="Preview HTML"
+                srcDoc={sanitizeHtmlForSandbox(htmlForm.htmlContent)}
+                className="w-full h-[356px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingHtmlId(null);
+                setMode('library');
+              }}
+              className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              disabled={savingHtml}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-700 disabled:opacity-60 text-white text-xs font-semibold"
+            >
+              <Save className="w-4 h-4" />
+              {savingHtml ? 'Salvando...' : editingHtmlId ? 'Atualizar Material HTML' : 'Salvar Material HTML'}
+            </button>
+          </div>
+        </form>
+      )}
+
       {/* ==================== MULTI-LINKS BATCH MODE ==================== */}
       {mode === 'multi_links' && (
         <form
@@ -1127,7 +1747,6 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
             </div>
           </div>
 
-          {/* Quick Bulk Paste Box */}
           <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#19203E] border border-slate-200 dark:border-slate-700 space-y-2">
             <p className="text-xs font-bold">Importar várias URLs de uma vez (opcional)</p>
             <textarea
@@ -1146,7 +1765,6 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
             </button>
           </div>
 
-          {/* Dynamic Link Rows */}
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="font-display text-sm font-bold">Lista de Links ({linkRows.length})</h2>
@@ -1236,51 +1854,94 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
               disabled={savingLinks}
               className="px-5 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-60 text-white text-xs font-semibold"
             >
-              {savingLinks ? 'Salvando...' : `Salvar Todos os Links`}
+              {savingLinks ? 'Salvando...' : 'Salvar Todos os Links'}
             </button>
           </div>
         </form>
       )}
 
-      {/* ==================== SEND MATERIAL MODE ==================== */}
+      {/* ==================== SHARE FOLDER / SEND MATERIAL MODE ==================== */}
       {mode === 'send' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <form
-            onSubmit={handleSendMaterial}
-            className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-5 space-y-4"
+            onSubmit={handleSendOrShare}
+            className="lg:col-span-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-5 space-y-4"
           >
-            <h2 className="font-display text-base font-bold">Novo Envio Direcionado</h2>
-
-            <div>
-              <label className="text-xs font-semibold block mb-1">Material *</label>
-              <select
-                required
-                value={sendMatId}
-                onChange={(e) => setSendMatId(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
-              >
-                <option value="">Selecione um material...</option>
-                {activeMaterialsAll.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.title} ({m.fileType} v{m.version})
-                  </option>
-                ))}
-              </select>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-base font-bold">Compartilhar com Alunos / Turma</h2>
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#19203E]">
+                <button
+                  type="button"
+                  onClick={() => setSendScope('folder')}
+                  className={`px-3 py-1 rounded-lg text-xs font-semibold ${
+                    sendScope === 'folder' ? 'bg-violet-600 text-white' : 'text-slate-500'
+                  }`}
+                >
+                  Pasta Inteira
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSendScope('material')}
+                  className={`px-3 py-1 rounded-lg text-xs font-semibold ${
+                    sendScope === 'material' ? 'bg-violet-600 text-white' : 'text-slate-500'
+                  }`}
+                >
+                  Arquivo Único
+                </button>
+              </div>
             </div>
+
+            {sendScope === 'folder' ? (
+              <div className="space-y-2">
+                <label className="text-xs font-semibold block">Selecionar Pasta para Compartilhar *</label>
+                <select
+                  value={sendFolderName}
+                  onChange={(e) => setSendFolderName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                >
+                  {folderCards.map((fc) => (
+                    <option key={fc.name} value={fc.name}>
+                      📁 {fc.name} ({fc.fileCount} arquivo(s) · {fc.linkCount} link(s))
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-slate-500">
+                  Ao compartilhar a pasta, o aluno entra no painel dele, vê somente as pastas compartilhadas com ele e todos os arquivos, HTML e links dentro dela — com status Pendente / Iniciado / Finalizado rastreados!
+                </p>
+              </div>
+            ) : (
+              <div>
+                <label className="text-xs font-semibold block mb-1">Material *</label>
+                <select
+                  required
+                  value={sendMatId}
+                  onChange={(e) => setSendMatId(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                >
+                  <option value="">Selecione um material...</option>
+                  {activeMaterialsAll.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.title} ({m.fileType} v{m.version})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div>
               <label className="text-xs font-semibold block mb-1">Destinatário</label>
-              <div className="grid grid-cols-3 gap-1.5">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                 {[
                   { value: 'class', label: 'Turma inteira' },
                   { value: 'student', label: 'Um aluno' },
                   { value: 'students', label: 'Vários alunos' },
+                  { value: 'all_students', label: 'Todos alunos' },
                 ].map((opt) => (
                   <button
                     type="button"
                     key={opt.value}
                     onClick={() => {
-                      setTargetType(opt.value as 'class' | 'student' | 'students');
+                      setTargetType(opt.value as typeof targetType);
                       setSelectedStudentIds([]);
                     }}
                     className={`py-2 px-2 text-xs font-semibold rounded-xl border ${
@@ -1295,7 +1956,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
               </div>
             </div>
 
-            {targetType === 'class' ? (
+            {targetType === 'class' && (
               <div>
                 <label className="text-xs font-semibold block mb-1">Selecionar Turma *</label>
                 <select
@@ -1311,27 +1972,32 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                   ))}
                 </select>
               </div>
-            ) : (
+            )}
+
+            {(targetType === 'student' || targetType === 'students') && (
               <div>
                 <label className="text-xs font-semibold block mb-1.5">Selecionar Aluno(s) *</label>
-                <div className="max-h-40 overflow-y-auto space-y-1.5 p-2 rounded-xl bg-slate-50 dark:bg-[#19203E] border border-slate-200 dark:border-slate-700">
+                <div className="max-h-44 overflow-y-auto space-y-1.5 p-2.5 rounded-xl bg-slate-50 dark:bg-[#19203E] border border-slate-200 dark:border-slate-700">
                   {activeStudents.map((st) => {
                     const checked = selectedStudentIds.includes(st.id);
                     return (
-                      <label key={st.id} className="flex items-center gap-2 text-xs cursor-pointer py-1">
-                        <input
-                          type={targetType === 'student' ? 'radio' : 'checkbox'}
-                          name="targetStudent"
-                          checked={checked}
-                          onChange={() => {
-                            if (targetType === 'student') setSelectedStudentIds([st.id]);
-                            else
-                              setSelectedStudentIds((prev) =>
-                                prev.includes(st.id) ? prev.filter((x) => x !== st.id) : [...prev, st.id]
-                              );
-                          }}
-                        />
-                        <span>{st.fullName} ({st.cefrLevel})</span>
+                      <label key={st.id} className="flex items-center justify-between gap-2 text-xs cursor-pointer py-1 px-1.5 rounded hover:bg-slate-200/40 dark:hover:bg-slate-800/40">
+                        <span className="flex items-center gap-2">
+                          <input
+                            type={targetType === 'student' ? 'radio' : 'checkbox'}
+                            name="targetStudent"
+                            checked={checked}
+                            onChange={() => {
+                              if (targetType === 'student') setSelectedStudentIds([st.id]);
+                              else
+                                setSelectedStudentIds((prev) =>
+                                  prev.includes(st.id) ? prev.filter((x) => x !== st.id) : [...prev, st.id]
+                                );
+                            }}
+                          />
+                          <span className="font-semibold">{st.fullName}</span>
+                        </span>
+                        <span className="text-[10px] text-slate-400">{st.cefrLevel}</span>
                       </label>
                     );
                   })}
@@ -1339,13 +2005,41 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
               </div>
             )}
 
+            {targetType === 'all_students' && (
+              <p className="text-xs text-emerald-500 font-semibold">
+                Será compartilhado com todos os {activeStudents.length} aluno(s) cadastrados.
+              </p>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-semibold block mb-1">Data de envio</label>
+                <input
+                  type="date"
+                  value={sendDate}
+                  onChange={(e) => setSendDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-semibold block mb-1">Prazo de conclusão (opcional)</label>
+                <input
+                  type="date"
+                  value={dueDate}
+                  onChange={(e) => setDueDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                />
+              </div>
+            </div>
+
             <div>
-              <label className="text-xs font-semibold block mb-1">Prazo de leitura / estudo (opcional)</label>
-              <input
-                type="date"
-                value={dueDate}
-                onChange={(e) => setDueDate(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+              <label className="text-xs font-semibold block mb-1">Orientações / Anotação do Professor (opcional)</label>
+              <textarea
+                rows={2}
+                value={sendTeacherNotes}
+                onChange={(e) => setSendTeacherNotes(e.target.value)}
+                placeholder="Ex: Estudar os itens 1 e 2 antes da próxima aula e marcar como finalizado."
+                className="w-full px-3 py-2 text-xs rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
               />
             </div>
 
@@ -1354,39 +2048,395 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
               disabled={sending}
               className="w-full py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
             >
-              <Send className="w-4 h-4" />
-              {sending ? 'Enviando e notificando...' : 'Registrar Envio Agora'}
+              <Share2 className="w-4 h-4" />
+              {sending
+                ? 'Compartilhando e registrando...'
+                : sendScope === 'folder'
+                  ? 'Compartilhar Pasta Agora'
+                  : 'Enviar Material Agora'}
             </button>
           </form>
 
-          <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-5">
-            <h2 className="font-display text-base font-bold mb-4">Histórico de Envios ({materialAssignments.length})</h2>
-            {materialAssignments.length === 0 ? (
-              <p className="text-sm text-slate-500 py-8 text-center">Nenhum envio registrado ainda.</p>
-            ) : (
-              <div className="space-y-2.5">
-                {materialAssignments.map((asg) => (
+          <div className="lg:col-span-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-base font-bold">Pastas Compartilhadas & Envios Recentes</h2>
+              <button
+                onClick={() => setMode('tracking')}
+                className="text-xs font-semibold text-violet-500 hover:underline"
+              >
+                Ver rastreamento completo →
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              {folderCards
+                .filter((fc) => fc.sharedCount > 0)
+                .map((fc) => (
                   <div
-                    key={asg.id}
-                    className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#19203E] flex flex-wrap items-center justify-between gap-2"
+                    key={`shared-fld-${fc.name}`}
+                    className="p-3.5 rounded-xl bg-violet-500/10 border border-violet-500/20 flex flex-wrap items-center justify-between gap-2"
                   >
                     <div>
-                      <p className="text-sm font-bold">{asg.materialTitle}</p>
+                      <p className="text-sm font-bold flex items-center gap-1.5">
+                        <Folder className="w-4 h-4 text-violet-500" /> Pasta: {fc.name}
+                      </p>
                       <p className="text-xs text-slate-500">
-                        Para: <strong>{asg.targetName}</strong> · Remetente: {asg.senderName || 'Professor'} · Prazo:{' '}
-                        {formatDateBR(asg.dueDate)}
+                        {fc.sharedCount} aluno(s) com acesso · {fc.total} item(ns) · Enviada em {formatDateBR(fc.sentDate)}
+                        {fc.dueDate ? ` · Prazo: ${formatDateBR(fc.dueDate)}` : ''}
                       </p>
                     </div>
-                    <span className="text-xs font-bold text-emerald-500 capitalize">{asg.status}</span>
+                    <button
+                      onClick={() => {
+                        setTrkFolder(fc.name);
+                        setMode('tracking');
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-violet-600 text-white text-[11px] font-semibold"
+                    >
+                      Acompanhar
+                    </button>
                   </div>
                 ))}
+
+              {materialAssignments.slice(0, 8).map((asg) => (
+                <div
+                  key={asg.id}
+                  className="p-3 rounded-xl bg-slate-50 dark:bg-[#19203E] flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div>
+                    <p className="text-xs font-bold">{asg.materialTitle}</p>
+                    <p className="text-[11px] text-slate-500">
+                      Para: <strong>{asg.targetName}</strong> · Prazo: {formatDateBR(asg.dueDate)}
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-bold text-emerald-500 capitalize">{asg.status}</span>
+                </div>
+              ))}
+
+              {folderCards.every((fc) => fc.sharedCount === 0) && materialAssignments.length === 0 && (
+                <p className="text-sm text-slate-500 py-8 text-center">Nenhum compartilhamento registrado ainda.</p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TEACHER PROGRESS TRACKING DASHBOARD ==================== */}
+      {mode === 'tracking' && (
+        <div className="space-y-4">
+          {/* Color-coded KPI cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <button
+              onClick={() => setTrkStatus(trkStatus === 'pending' ? 'all' : 'pending')}
+              className={`p-4 rounded-2xl border text-left transition-all ${
+                trkStatus === 'pending'
+                  ? 'border-amber-500 bg-amber-500/15'
+                  : 'border-amber-500/25 bg-white dark:bg-[#131830]'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-amber-500 uppercase">Pendente (Não abriu)</span>
+                <Clock className="w-5 h-5 text-amber-500" />
               </div>
+              <p className="font-display text-2xl font-extrabold text-amber-500 mt-1 tabular-nums">
+                {trackingStats.pending}
+              </p>
+            </button>
+
+            <button
+              onClick={() => setTrkStatus(trkStatus === 'in_progress' ? 'all' : 'in_progress')}
+              className={`p-4 rounded-2xl border text-left transition-all ${
+                trkStatus === 'in_progress'
+                  ? 'border-sky-500 bg-sky-500/15'
+                  : 'border-sky-500/25 bg-white dark:bg-[#131830]'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-sky-500 uppercase">Iniciado / Abriu</span>
+                <PlayCircle className="w-5 h-5 text-sky-500" />
+              </div>
+              <p className="font-display text-2xl font-extrabold text-sky-500 mt-1 tabular-nums">
+                {trackingStats.inProgress}
+              </p>
+            </button>
+
+            <button
+              onClick={() => setTrkStatus(trkStatus === 'completed' ? 'all' : 'completed')}
+              className={`p-4 rounded-2xl border text-left transition-all ${
+                trkStatus === 'completed'
+                  ? 'border-emerald-500 bg-emerald-500/15'
+                  : 'border-emerald-500/25 bg-white dark:bg-[#131830]'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-emerald-500 uppercase">Finalizado / Realizado</span>
+                <CheckCircle2 className="w-5 h-5 text-emerald-500" />
+              </div>
+              <p className="font-display text-2xl font-extrabold text-emerald-500 mt-1 tabular-nums">
+                {trackingStats.completed}
+              </p>
+            </button>
+          </div>
+
+          {/* Tracking Filters */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative min-w-[200px] flex-1 max-w-xs">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={trkSearch}
+                onChange={(e) => setTrkSearch(e.target.value)}
+                placeholder="Buscar aluno, pasta ou material..."
+                className="w-full pl-9 pr-3 py-2 text-xs rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-800"
+              />
+            </div>
+
+            <select
+              value={trkStudentEmail}
+              onChange={(e) => setTrkStudentEmail(e.target.value)}
+              className="px-3 py-2 text-xs font-semibold rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-800"
+            >
+              <option value="all">Todos os alunos</option>
+              {activeStudents.map((st) => (
+                <option key={st.id} value={st.studentEmail || st.email}>
+                  {st.fullName}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={trkFolder}
+              onChange={(e) => setTrkFolder(e.target.value)}
+              className="px-3 py-2 text-xs font-semibold rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-800"
+            >
+              <option value="all">Todas as pastas</option>
+              {allFolderNames.map((f) => (
+                <option key={f} value={f}>Pasta: {f}</option>
+              ))}
+            </select>
+
+            <select
+              value={trkStatus}
+              onChange={(e) => setTrkStatus(e.target.value as typeof trkStatus)}
+              className="px-3 py-2 text-xs font-semibold rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-800"
+            >
+              <option value="all">Todos os status</option>
+              <option value="pending">Pendente (Âmbar)</option>
+              <option value="in_progress">Iniciado / Abriu (Azul)</option>
+              <option value="completed">Finalizado (Verde)</option>
+            </select>
+          </div>
+
+          {/* Tracking Table / Cards */}
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] divide-y divide-slate-100 dark:divide-slate-800">
+            {filteredTrackings.length === 0 ? (
+              <div className="p-12 text-center space-y-3">
+                <p className="text-sm text-slate-500">
+                  Nenhum envio rastreado encontrado. Compartilhe uma pasta ou material na aba "Compartilhar Pasta" para monitorar se o aluno abriu e finalizou.
+                </p>
+                <button
+                  onClick={() => setMode('send')}
+                  className="px-4 py-2 rounded-xl bg-violet-600 text-white text-xs font-semibold"
+                >
+                  Compartilhar Pasta agora
+                </button>
+              </div>
+            ) : (
+              filteredTrackings.map((t) => {
+                const studentObj = activeStudents.find(
+                  (s) => normalizeEmail(s.studentEmail || s.email) === normalizeEmail(t.studentEmail)
+                );
+                const waMsg = `Olá ${t.studentName || studentObj?.fullName || ''}! 👋\nLembrete sobre o material "${t.targetTitle}" (Pasta: ${t.folderName || 'Geral'})${t.dueDate ? ` com prazo até ${formatDateBR(t.dueDate)}` : ''}.\nAcesse seu portal no Teacher Hub Pro e marque como finalizado ao concluir! 📚`;
+
+                return (
+                  <div key={t.id} className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <div className="space-y-1.5 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {renderTrackingStatusBadge(t.status)}
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#1B2242] text-[10px] font-bold uppercase text-slate-500">
+                          {t.targetKind === 'folder' ? 'Pasta' : t.targetKind === 'link' ? 'Link' : 'Material'}
+                        </span>
+                        <p className="text-sm font-bold truncate">{t.targetTitle}</p>
+                        {(t.resentCount || 0) > 0 && (
+                          <span className="px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-500 text-[10px] font-bold">
+                            Reenviado {t.resentCount}x
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="text-xs text-slate-500">
+                        Aluno: <strong className="text-slate-700 dark:text-slate-200">{t.studentName || t.studentEmail}</strong>
+                        {t.folderName ? ` · Pasta: ${t.folderName}` : ''}
+                        {t.className ? ` · ${t.className}` : ''}
+                      </p>
+
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
+                        <span>Enviado em: <strong>{formatDateBR(t.sentDate)}</strong></span>
+                        {t.dueDate && <span>Prazo: <strong>{formatDateBR(t.dueDate)}</strong></span>}
+                        <span className={t.openedAt ? 'text-sky-500 font-semibold' : ''}>
+                          Abriu: {t.openedAt ? formatIsoShortBR(t.openedAt) : 'Ainda não abriu'}
+                        </span>
+                        <span className={t.completedAt ? 'text-emerald-500 font-semibold' : ''}>
+                          Finalizou: {t.completedAt ? formatIsoShortBR(t.completedAt) : '—'}
+                        </span>
+                      </div>
+
+                      {t.teacherNotes && (
+                        <div className="mt-1.5 p-2 rounded-lg bg-violet-500/10 border border-violet-500/20 text-xs text-slate-700 dark:text-slate-200">
+                          <strong className="text-violet-500">Nota do Professor:</strong> {t.teacherNotes}
+                        </div>
+                      )}
+                      {t.studentNote && (
+                        <div className="mt-1 p-2 rounded-lg bg-sky-500/10 border border-sky-500/20 text-xs text-slate-700 dark:text-slate-200">
+                          <strong className="text-sky-500">Comentário do Aluno:</strong> {t.studentNote}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        onClick={() => {
+                          setNoteModalTracking(t);
+                          setNoteDraft(t.teacherNotes || '');
+                          setNoteStatusDraft(t.status);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-violet-600/15 text-violet-500 hover:bg-violet-600/25 text-xs font-semibold"
+                      >
+                        <StickyNote className="w-3.5 h-3.5" /> Anotações / Status
+                      </button>
+
+                      <button
+                        onClick={() => {
+                          setResendModalTracking(t);
+                          setResendDueDate(t.dueDate || '');
+                          setResendResetStatus(true);
+                          setResendNote(t.teacherNotes || '');
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/15 text-amber-500 hover:bg-amber-500/25 text-xs font-semibold"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" /> Reenviar
+                      </button>
+
+                      <a
+                        href={buildWhatsAppUrl(studentObj?.whatsapp || studentObj?.phone, waMsg)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 text-xs font-semibold"
+                      >
+                        <Share2 className="w-3.5 h-3.5" /> WhatsApp
+                      </a>
+                    </div>
+                  </div>
+                );
+              })
             )}
           </div>
         </div>
       )}
 
       {/* ==================== MODALS ==================== */}
+      {/* Teacher Notes & Status Modal */}
+      {noteModalTracking && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] p-6">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-display text-base font-bold">Anotações do Professor</h3>
+              <button onClick={() => setNoteModalTracking(null)}><X className="w-5 h-5" /></button>
+            </div>
+            <p className="text-xs text-slate-500 mb-3">
+              {noteModalTracking.targetTitle} · <strong>{noteModalTracking.studentName || noteModalTracking.studentEmail}</strong>
+            </p>
+            <form onSubmit={handleSaveTrackingNotes} className="space-y-3">
+              <div>
+                <label className="text-xs font-semibold block mb-1">Status de acompanhamento</label>
+                <select
+                  value={noteStatusDraft}
+                  onChange={(e) => setNoteStatusDraft(e.target.value as MaterialTrackingStatus)}
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                >
+                  <option value="pending">Pendente (Âmbar)</option>
+                  <option value="in_progress">Iniciado / Abriu (Azul)</option>
+                  <option value="completed">Finalizado / Realizado (Verde)</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-semibold block mb-1">Nota / Feedback / Anotação</label>
+                <textarea
+                  rows={4}
+                  value={noteDraft}
+                  onChange={(e) => setNoteDraft(e.target.value)}
+                  placeholder="Escreva observações pedagógicas, nota ou orientações para este aluno..."
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setNoteModalTracking(null)} className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs">
+                  Cancelar
+                </button>
+                <button type="submit" disabled={savingTrackingAction} className="px-4 py-2 rounded-xl bg-violet-600 text-white text-xs font-semibold">
+                  {savingTrackingAction ? 'Salvando...' : 'Salvar Anotação'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Resend Tracking Modal */}
+      {resendModalTracking && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] p-6">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-display text-base font-bold flex items-center gap-2">
+                <RefreshCw className="w-4 h-4 text-amber-500" /> Reenviar ao Aluno
+              </h3>
+              <button onClick={() => setResendModalTracking(null)}><X className="w-5 h-5" /></button>
+            </div>
+            <p className="text-xs text-slate-500 mb-3">
+              Item: <strong>{resendModalTracking.targetTitle}</strong><br />
+              Destinatário: <strong>{resendModalTracking.studentName || resendModalTracking.studentEmail}</strong>
+            </p>
+            <form onSubmit={handleConfirmResend} className="space-y-3">
+              <div>
+                <label className="text-xs font-semibold block mb-1">Novo prazo (opcional)</label>
+                <input
+                  type="date"
+                  value={resendDueDate}
+                  onChange={(e) => setResendDueDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-semibold block mb-1">Observação do reenvio</label>
+                <textarea
+                  rows={3}
+                  value={resendNote}
+                  onChange={(e) => setResendNote(e.target.value)}
+                  placeholder="Ex: Reenviado para revisão antes da avaliação..."
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resendResetStatus}
+                  onChange={(e) => setResendResetStatus(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span>Voltar status para "Pendente" para o aluno refazer / confirmar leitura</span>
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setResendModalTracking(null)} className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs">
+                  Cancelar
+                </button>
+                <button type="submit" disabled={savingTrackingAction} className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold">
+                  {savingTrackingAction ? 'Reenviando...' : 'Confirmar Reenvio'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Folder Create/Edit Modal */}
       {folderModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
@@ -1568,18 +2618,27 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
         </div>
       )}
 
-      {/* Preview Modal */}
+      {/* Preview Modal (with Strict Sandboxed HTML Preview) */}
       {previewItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
-          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] p-6 space-y-4">
+          <div className="w-full max-w-3xl rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] p-6 space-y-4">
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="font-display text-lg font-bold">{previewItem.title}</h3>
-                <p className="text-xs text-slate-500">{previewItem.fileName} · v{previewItem.version} · {previewItem.fileType}</p>
+                <p className="text-xs text-slate-500">
+                  {previewItem.fileName} · v{previewItem.version} · {previewItem.fileType}
+                </p>
               </div>
               <button onClick={() => setPreviewItem(null)}><X className="w-5 h-5" /></button>
             </div>
-            {(previewItem.storageUrl || previewItem.inlinePreview) && ['JPG', 'PNG'].includes(previewItem.fileType) ? (
+            {previewItem.fileType.toUpperCase() === 'HTML' && previewItem.htmlContent ? (
+              <iframe
+                sandbox=""
+                title={previewItem.title}
+                srcDoc={sanitizeHtmlForSandbox(previewItem.htmlContent)}
+                className="w-full h-[65vh] rounded-xl border border-slate-200 dark:border-slate-700 bg-white"
+              />
+            ) : (previewItem.storageUrl || previewItem.inlinePreview) && ['JPG', 'PNG'].includes(previewItem.fileType) ? (
               <img
                 src={previewItem.storageUrl || previewItem.inlinePreview}
                 alt={previewItem.title}

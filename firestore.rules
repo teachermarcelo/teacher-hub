@@ -140,8 +140,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'teacherId', 'classId', 'className', 'title', 'date', 'time', 'durationMin',
           'topic', 'meetingUrl', 'notes', 'scheduleType', 'recurrenceDays', 'seriesId',
-          'materialIds', 'linkIds', 'activityIds', 'studentEmails', 'presentStudentIds',
-          'status', 'deleted', 'createdAt', 'updatedAt'
+          'materialIds', 'linkIds', 'activityIds', 'studentIds', 'studentNames',
+          'studentEmails', 'presentStudentIds', 'status', 'deleted', 'createdAt', 'updatedAt'
         ])
         && isStringBounded(data.teacherId, 1, 128)
         && isOptionalString(data, 'classId', 128)
@@ -159,6 +159,8 @@ service cloud.firestore {
         && (!('materialIds' in data) || isBoundedStringList(data.materialIds, 50))
         && (!('linkIds' in data) || isBoundedStringList(data.linkIds, 50))
         && (!('activityIds' in data) || isBoundedStringList(data.activityIds, 50))
+        && (!('studentIds' in data) || isBoundedStringList(data.studentIds, 80))
+        && (!('studentNames' in data) || isBoundedStringList(data.studentNames, 80))
         && (!('studentEmails' in data) || isBoundedStringList(data.studentEmails, 80))
         && (!('presentStudentIds' in data) || isBoundedStringList(data.presentStudentIds, 80))
         && data.status in ['scheduled', 'completed', 'cancelled']
@@ -171,9 +173,9 @@ service cloud.firestore {
       return data.keys().hasAll(['teacherId', 'title', 'fileName', 'fileType', 'version', 'status', 'deleted', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'teacherId', 'title', 'description', 'fileName', 'fileType', 'fileSizeKb',
-          'folder', 'category', 'version', 'storageUrl', 'inlinePreview', 'accessLevel',
-          'assignedClassIds', 'assignedStudentIds', 'studentEmails',
-          'status', 'deleted', 'createdAt', 'updatedAt'
+          'folder', 'category', 'version', 'storageUrl', 'inlinePreview', 'htmlContent',
+          'sentDate', 'accessLevel', 'assignedClassIds', 'assignedStudentIds',
+          'studentEmails', 'status', 'deleted', 'createdAt', 'updatedAt'
         ])
         && isStringBounded(data.teacherId, 1, 128)
         && isStringBounded(data.title, 1, 160)
@@ -186,6 +188,8 @@ service cloud.firestore {
         && data.version is number && data.version >= 1 && data.version <= 999
         && isOptionalString(data, 'storageUrl', 1000)
         && isOptionalString(data, 'inlinePreview', 250000)
+        && isOptionalString(data, 'htmlContent', 150000)
+        && isOptionalString(data, 'sentDate', 20)
         && (!('accessLevel' in data) || data.accessLevel in ['private', 'class', 'public'])
         && (!('assignedClassIds' in data) || isBoundedStringList(data.assignedClassIds, 50))
         && (!('assignedStudentIds' in data) || isBoundedStringList(data.assignedStudentIds, 80))
@@ -308,12 +312,51 @@ service cloud.firestore {
 
     function isValidMaterialFolder(data) {
       return data.keys().hasAll(['teacherId', 'name', 'deleted', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['teacherId', 'name', 'description', 'color', 'deleted', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'teacherId', 'name', 'description', 'color', 'sharedClassIds',
+          'sharedStudentIds', 'sharedStudentEmails', 'sentDate', 'dueDate',
+          'deleted', 'createdAt', 'updatedAt'
+        ])
         && isStringBounded(data.teacherId, 1, 128)
         && isStringBounded(data.name, 1, 80)
         && isOptionalString(data, 'description', 300)
         && isOptionalString(data, 'color', 30)
+        && (!('sharedClassIds' in data) || isBoundedStringList(data.sharedClassIds, 50))
+        && (!('sharedStudentIds' in data) || isBoundedStringList(data.sharedStudentIds, 80))
+        && (!('sharedStudentEmails' in data) || isBoundedStringList(data.sharedStudentEmails, 80))
+        && isOptionalString(data, 'sentDate', 20)
+        && isOptionalString(data, 'dueDate', 20)
         && data.deleted is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMaterialTracking(data) {
+      return data.keys().hasAll(['teacherId', 'targetKind', 'targetId', 'targetTitle', 'studentEmail', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'teacherId', 'targetKind', 'targetId', 'targetTitle', 'folderName',
+          'classId', 'className', 'studentId', 'studentName', 'studentEmail',
+          'status', 'sentDate', 'dueDate', 'openedAt', 'completedAt',
+          'resentCount', 'teacherNotes', 'studentNote', 'createdAt', 'updatedAt'
+        ])
+        && isStringBounded(data.teacherId, 1, 128)
+        && data.targetKind in ['material', 'folder', 'link']
+        && isStringBounded(data.targetId, 1, 128)
+        && isStringBounded(data.targetTitle, 1, 160)
+        && isOptionalString(data, 'folderName', 80)
+        && isOptionalString(data, 'classId', 128)
+        && isOptionalString(data, 'className', 120)
+        && isOptionalString(data, 'studentId', 128)
+        && isOptionalString(data, 'studentName', 120)
+        && isStringBounded(data.studentEmail, 3, 160)
+        && data.status in ['pending', 'in_progress', 'completed']
+        && isOptionalString(data, 'sentDate', 20)
+        && isOptionalString(data, 'dueDate', 20)
+        && isOptionalString(data, 'openedAt', 40)
+        && isOptionalString(data, 'completedAt', 40)
+        && (!('resentCount' in data) || (data.resentCount is number && data.resentCount >= 0 && data.resentCount <= 100))
+        && isOptionalString(data, 'teacherNotes', 2000)
+        && isOptionalString(data, 'studentNote', 1000)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -532,8 +575,8 @@ service cloud.firestore {
           (existing().teacherId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
             'classId', 'className', 'title', 'date', 'time', 'durationMin', 'topic',
             'meetingUrl', 'notes', 'scheduleType', 'recurrenceDays', 'seriesId',
-            'materialIds', 'linkIds', 'activityIds', 'studentEmails', 'presentStudentIds',
-            'status', 'deleted', 'updatedAt'
+            'materialIds', 'linkIds', 'activityIds', 'studentIds', 'studentNames',
+            'studentEmails', 'presentStudentIds', 'status', 'deleted', 'updatedAt'
           ]))
         );
       allow delete: if isValidId(lessonId) && isAuthenticated() && (existing().teacherId == request.auth.uid || isSuperAdmin());
@@ -562,17 +605,25 @@ service cloud.firestore {
           isSuperAdmin() ||
           (existing().teacherId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
             'title', 'description', 'fileName', 'fileType', 'fileSizeKb', 'folder',
-            'category', 'version', 'storageUrl', 'inlinePreview', 'accessLevel',
-            'assignedClassIds', 'assignedStudentIds', 'studentEmails', 'status',
-            'deleted', 'updatedAt'
+            'category', 'version', 'storageUrl', 'inlinePreview', 'htmlContent',
+            'sentDate', 'accessLevel', 'assignedClassIds', 'assignedStudentIds',
+            'studentEmails', 'status', 'deleted', 'updatedAt'
           ]))
         );
       allow delete: if isValidId(materialId) && isAuthenticated() && (existing().teacherId == request.auth.uid || isSuperAdmin());
     }
 
     match /folders/{folderId} {
-      allow get: if isValidId(folderId) && isAuthenticated() && (existing().teacherId == request.auth.uid || isSuperAdmin());
-      allow list: if isAuthenticated() && (resource.data.teacherId == request.auth.uid || isSuperAdmin());
+      allow get: if isValidId(folderId) && isAuthenticated() && (
+        existing().teacherId == request.auth.uid ||
+        ('sharedStudentEmails' in existing() && request.auth.token.email in existing().sharedStudentEmails) ||
+        isSuperAdmin()
+      );
+      allow list: if isAuthenticated() && (
+        resource.data.teacherId == request.auth.uid ||
+        ('sharedStudentEmails' in resource.data && request.auth.token.email in resource.data.sharedStudentEmails) ||
+        isSuperAdmin()
+      );
       allow create: if isValidId(folderId) && isAuthenticated() && isValidMaterialFolder(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -584,10 +635,51 @@ service cloud.firestore {
         && (
           isSuperAdmin() ||
           (existing().teacherId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'description', 'color', 'deleted', 'updatedAt'
+            'name', 'description', 'color', 'sharedClassIds', 'sharedStudentIds',
+            'sharedStudentEmails', 'sentDate', 'dueDate', 'deleted', 'updatedAt'
           ]))
         );
       allow delete: if isValidId(folderId) && isAuthenticated() && (existing().teacherId == request.auth.uid || isSuperAdmin());
+    }
+
+    match /materialTrackings/{trackingId} {
+      allow get: if isValidId(trackingId) && isAuthenticated() && (
+        existing().teacherId == request.auth.uid ||
+        existing().studentEmail == request.auth.token.email ||
+        isSuperAdmin()
+      );
+      allow list: if isAuthenticated() && (
+        resource.data.teacherId == request.auth.uid ||
+        resource.data.studentEmail == request.auth.token.email ||
+        isSuperAdmin()
+      );
+      allow create: if isValidId(trackingId) && isAuthenticated() && isValidMaterialTracking(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          incoming().teacherId == request.auth.uid ||
+          incoming().studentEmail == request.auth.token.email ||
+          isSuperAdmin()
+        );
+      allow update: if isValidId(trackingId) && isAuthenticated() && isValidMaterialTracking(incoming())
+        && incoming().teacherId == existing().teacherId
+        && incoming().targetId == existing().targetId
+        && incoming().studentEmail == existing().studentEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          (existing().teacherId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
+            'targetTitle', 'folderName', 'classId', 'className', 'studentName',
+            'status', 'sentDate', 'dueDate', 'resentCount', 'teacherNotes', 'updatedAt'
+          ])) ||
+          (existing().studentEmail == request.auth.token.email
+            && incoming().status in ['in_progress', 'completed']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'openedAt', 'completedAt', 'studentNote', 'updatedAt'
+            ]))
+        );
+      allow delete: if isValidId(trackingId) && isAuthenticated() && (existing().teacherId == request.auth.uid || isSuperAdmin());
     }
 
     match /materialAssignments/{assignmentId} {

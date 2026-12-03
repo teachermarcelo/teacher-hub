@@ -95,6 +95,8 @@ export interface LessonRecord {
   materialIds?: string[];
   linkIds?: string[];
   activityIds?: string[];
+  studentIds?: string[];
+  studentNames?: string[];
   studentEmails: string[];
   presentStudentIds: string[];
   status: 'scheduled' | 'completed' | 'cancelled';
@@ -115,7 +117,8 @@ export type MaterialFileType =
   | 'PNG'
   | 'MP3'
   | 'MP4'
-  | 'ZIP';
+  | 'ZIP'
+  | 'HTML';
 
 export interface MaterialRecord {
   id: string;
@@ -130,6 +133,8 @@ export interface MaterialRecord {
   version: number;
   storageUrl?: string;
   inlinePreview?: string;
+  htmlContent?: string;
+  sentDate?: string;
   accessLevel: 'private' | 'class' | 'public';
   assignedClassIds: string[];
   assignedStudentIds: string[];
@@ -293,7 +298,38 @@ export interface MaterialFolderRecord {
   name: string;
   description?: string;
   color?: string;
+  sharedClassIds?: string[];
+  sharedStudentIds?: string[];
+  sharedStudentEmails?: string[];
+  sentDate?: string;
+  dueDate?: string;
   deleted: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type MaterialTrackingStatus = 'pending' | 'in_progress' | 'completed';
+
+export interface MaterialTrackingRecord {
+  id: string;
+  teacherId: string;
+  targetKind: 'material' | 'folder' | 'link';
+  targetId: string;
+  targetTitle: string;
+  folderName?: string;
+  classId?: string;
+  className?: string;
+  studentId?: string;
+  studentName?: string;
+  studentEmail: string;
+  status: MaterialTrackingStatus;
+  sentDate?: string;
+  dueDate?: string;
+  openedAt?: string;
+  completedAt?: string;
+  resentCount?: number;
+  teacherNotes?: string;
+  studentNote?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

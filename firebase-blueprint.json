@@ -98,6 +98,8 @@
         "materialIds": { "type": "array" },
         "linkIds": { "type": "array" },
         "activityIds": { "type": "array" },
+        "studentIds": { "type": "array" },
+        "studentNames": { "type": "array" },
         "studentEmails": { "type": "array" },
         "presentStudentIds": { "type": "array" },
         "status": { "type": "string", "enum": ["scheduled", "completed", "cancelled"] },
@@ -123,6 +125,8 @@
         "version": { "type": "number" },
         "storageUrl": { "type": "string", "maxLength": 1000 },
         "inlinePreview": { "type": "string", "maxLength": 250000 },
+        "htmlContent": { "type": "string", "maxLength": 150000 },
+        "sentDate": { "type": "string", "maxLength": 20 },
         "accessLevel": { "type": "string", "enum": ["private", "class", "public"] },
         "assignedClassIds": { "type": "array" },
         "assignedStudentIds": { "type": "array" },
@@ -242,18 +246,51 @@
     },
     "MaterialFolder": {
       "title": "MaterialFolder",
-      "description": "Custom folder inside Materials Central for organizing files and multiple links.",
+      "description": "Custom folder inside Materials Central for organizing and sharing files, HTML lessons, and multiple links.",
       "type": "object",
       "properties": {
         "teacherId": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 80 },
         "description": { "type": "string", "maxLength": 300 },
         "color": { "type": "string", "maxLength": 30 },
+        "sharedClassIds": { "type": "array" },
+        "sharedStudentIds": { "type": "array" },
+        "sharedStudentEmails": { "type": "array" },
+        "sentDate": { "type": "string", "maxLength": 20 },
+        "dueDate": { "type": "string", "maxLength": 20 },
         "deleted": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["teacherId", "name", "deleted", "createdAt", "updatedAt"]
+    },
+    "MaterialTracking": {
+      "title": "MaterialTracking",
+      "description": "Per-student progress tracking for shared folders, materials, HTML lessons, and links.",
+      "type": "object",
+      "properties": {
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "targetKind": { "type": "string", "enum": ["material", "folder", "link"] },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetTitle": { "type": "string", "maxLength": 160 },
+        "folderName": { "type": "string", "maxLength": 80 },
+        "classId": { "type": "string", "maxLength": 128 },
+        "className": { "type": "string", "maxLength": 120 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "studentEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
+        "sentDate": { "type": "string", "maxLength": 20 },
+        "dueDate": { "type": "string", "maxLength": 20 },
+        "openedAt": { "type": "string", "maxLength": 40 },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "resentCount": { "type": "number" },
+        "teacherNotes": { "type": "string", "maxLength": 2000 },
+        "studentNote": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["teacherId", "targetKind", "targetId", "targetTitle", "studentEmail", "status", "createdAt", "updatedAt"]
     },
     "DailyTask": {
       "title": "DailyTask",
@@ -393,6 +430,7 @@
     "/subscriptions/{subId}": { "schema": { "$ref": "#/entities/Subscription" }, "description": "Platform SaaS subscription plans managed by Admin." },
     "/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Append-only operational audit logs." },
     "/settings/{settingId}": { "schema": { "$ref": "#/entities/AppSetting" }, "description": "Global platform and teacher settings." },
-    "/folders/{folderId}": { "schema": { "$ref": "#/entities/MaterialFolder" }, "description": "Custom folders in Materials Central for organizing files and links." }
+    "/folders/{folderId}": { "schema": { "$ref": "#/entities/MaterialFolder" }, "description": "Custom folders in Materials Central for organizing and sharing files and links." },
+    "/materialTrackings/{trackingId}": { "schema": { "$ref": "#/entities/MaterialTracking" }, "description": "Per-student opened/started/completed tracking with teacher notes and resends." }
   }
 }

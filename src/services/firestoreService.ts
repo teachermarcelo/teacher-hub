@@ -19,6 +19,8 @@ import {
   MaterialAssignment,
   MaterialFolderRecord,
   MaterialRecord,
+  MaterialTrackingRecord,
+  MaterialTrackingStatus,
   MessageRecord,
   NotificationRecord,
   ResourceLink,
@@ -28,7 +30,14 @@ import {
   UserProfile,
   UserRole,
 } from '../types/lms';
-import { clampString, generateSafeId, normalizeEmail, sanitizeUrl } from '../utils/security';
+import {
+  buildDeterministicTrackingId,
+  clampString,
+  generateSafeId,
+  normalizeEmail,
+  sanitizeHtmlForSandbox,
+  sanitizeUrl,
+} from '../utils/security';
 
 export async function logAudit(
   action: string,
@@ -330,6 +339,8 @@ export async function createLesson(
       materialIds: (data.materialIds || []).slice(0, 50),
       linkIds: (data.linkIds || []).slice(0, 50),
       activityIds: (data.activityIds || []).slice(0, 50),
+      studentIds: (data.studentIds || []).slice(0, 80),
+      studentNames: (data.studentNames || []).map((n) => clampString(n, 120)).slice(0, 80),
       studentEmails: (data.studentEmails || []).map(normalizeEmail).slice(0, 80),
       presentStudentIds: (data.presentStudentIds || []).slice(0, 80),
       status: data.status || 'scheduled',
@@ -393,6 +404,8 @@ export async function createRecurringLessons(
       materialIds: (baseData.materialIds || []).slice(0, 50),
       linkIds: (baseData.linkIds || []).slice(0, 50),
       activityIds: (baseData.activityIds || []).slice(0, 50),
+      studentIds: (baseData.studentIds || []).slice(0, 80),
+      studentNames: (baseData.studentNames || []).map((n) => clampString(n, 120)).slice(0, 80),
       studentEmails: (baseData.studentEmails || []).map(normalizeEmail).slice(0, 80),
       presentStudentIds: [],
       status: baseData.status || 'scheduled',
@@ -438,6 +451,8 @@ export async function updateLesson(
   if (patch.materialIds !== undefined) clean.materialIds = patch.materialIds.slice(0, 50);
   if (patch.linkIds !== undefined) clean.linkIds = patch.linkIds.slice(0, 50);
   if (patch.activityIds !== undefined) clean.activityIds = patch.activityIds.slice(0, 50);
+  if (patch.studentIds !== undefined) clean.studentIds = patch.studentIds.slice(0, 80);
+  if (patch.studentNames !== undefined) clean.studentNames = patch.studentNames.map((n) => clampString(n, 120)).slice(0, 80);
   if (patch.studentEmails !== undefined) clean.studentEmails = patch.studentEmails.map(normalizeEmail).slice(0, 80);
   if (patch.presentStudentIds !== undefined) clean.presentStudentIds = patch.presentStudentIds.slice(0, 80);
   if (patch.status !== undefined) clean.status = patch.status;
@@ -501,6 +516,8 @@ export async function createMaterial(
       version: Math.max(1, Number(data.version || 1)),
       storageUrl: clampString(data.storageUrl || '', 1000),
       inlinePreview: clampString(data.inlinePreview || '', 249000),
+      htmlContent: data.htmlContent ? sanitizeHtmlForSandbox(data.htmlContent).slice(0, 149000) : '',
+      sentDate: clampString(data.sentDate || new Date().toISOString().slice(0, 10), 20),
       accessLevel: data.accessLevel || 'class',
       assignedClassIds: (data.assignedClassIds || []).slice(0, 50),
       assignedStudentIds: (data.assignedStudentIds || []).slice(0, 80),
@@ -533,6 +550,10 @@ export async function updateMaterial(
   if (patch.version !== undefined) clean.version = Math.max(1, Number(patch.version));
   if (patch.storageUrl !== undefined) clean.storageUrl = clampString(patch.storageUrl, 1000);
   if (patch.inlinePreview !== undefined) clean.inlinePreview = clampString(patch.inlinePreview, 249000);
+  if (patch.htmlContent !== undefined) {
+    clean.htmlContent = patch.htmlContent ? sanitizeHtmlForSandbox(patch.htmlContent).slice(0, 149000) : '';
+  }
+  if (patch.sentDate !== undefined) clean.sentDate = clampString(patch.sentDate, 20);
   if (patch.accessLevel !== undefined) clean.accessLevel = patch.accessLevel;
   if (patch.assignedClassIds !== undefined) clean.assignedClassIds = patch.assignedClassIds.slice(0, 50);
   if (patch.assignedStudentIds !== undefined) clean.assignedStudentIds = patch.assignedStudentIds.slice(0, 80);
@@ -561,6 +582,11 @@ export async function createMaterialFolder(
       name: clampString(data.name, 80),
       description: clampString(data.description || '', 300),
       color: clampString(data.color || '#7c3aed', 30),
+      sharedClassIds: (data.sharedClassIds || []).slice(0, 50),
+      sharedStudentIds: (data.sharedStudentIds || []).slice(0, 80),
+      sharedStudentEmails: (data.sharedStudentEmails || []).map(normalizeEmail).slice(0, 80),
+      sentDate: clampString(data.sentDate || '', 20),
+      dueDate: clampString(data.dueDate || '', 20),
       deleted: false,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -581,6 +607,13 @@ export async function updateMaterialFolder(
   if (patch.name !== undefined) clean.name = clampString(patch.name, 80);
   if (patch.description !== undefined) clean.description = clampString(patch.description, 300);
   if (patch.color !== undefined) clean.color = clampString(patch.color, 30);
+  if (patch.sharedClassIds !== undefined) clean.sharedClassIds = patch.sharedClassIds.slice(0, 50);
+  if (patch.sharedStudentIds !== undefined) clean.sharedStudentIds = patch.sharedStudentIds.slice(0, 80);
+  if (patch.sharedStudentEmails !== undefined) {
+    clean.sharedStudentEmails = patch.sharedStudentEmails.map(normalizeEmail).slice(0, 80);
+  }
+  if (patch.sentDate !== undefined) clean.sentDate = clampString(patch.sentDate, 20);
+  if (patch.dueDate !== undefined) clean.dueDate = clampString(patch.dueDate, 20);
   if (patch.deleted !== undefined) clean.deleted = Boolean(patch.deleted);
   try {
     await updateDoc(doc(db, 'folders', id), clean);
@@ -588,6 +621,375 @@ export async function updateMaterialFolder(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `folders/${id}`);
   }
+}
+
+// ==================== MATERIAL & FOLDER PROGRESS TRACKING ====================
+export async function upsertMaterialTracking(
+  teacherId: string,
+  payload: {
+    targetKind: 'material' | 'folder' | 'link';
+    targetId: string;
+    targetTitle: string;
+    folderName?: string;
+    classId?: string;
+    className?: string;
+    studentId?: string;
+    studentName?: string;
+    studentEmail: string;
+    status?: MaterialTrackingStatus;
+    sentDate?: string;
+    dueDate?: string;
+    teacherNotes?: string;
+  },
+  existingTracking?: MaterialTrackingRecord
+): Promise<string> {
+  const normEmail = normalizeEmail(payload.studentEmail);
+  const id = existingTracking?.id || buildDeterministicTrackingId(payload.targetKind, payload.targetId, normEmail);
+  const today = new Date().toISOString().slice(0, 10);
+
+  try {
+    if (existingTracking) {
+      await updateDoc(doc(db, 'materialTrackings', id), {
+        targetTitle: clampString(payload.targetTitle, 160),
+        folderName: clampString(payload.folderName || existingTracking.folderName || '', 80),
+        classId: clampString(payload.classId || existingTracking.classId || '', 128),
+        className: clampString(payload.className || existingTracking.className || '', 120),
+        studentName: clampString(payload.studentName || existingTracking.studentName || '', 120),
+        sentDate: clampString(payload.sentDate || today, 20),
+        dueDate: clampString(payload.dueDate ?? existingTracking.dueDate ?? '', 20),
+        teacherNotes: clampString(payload.teacherNotes ?? existingTracking.teacherNotes ?? '', 2000),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'materialTrackings', id), {
+        teacherId,
+        targetKind: payload.targetKind,
+        targetId: clampString(payload.targetId, 128),
+        targetTitle: clampString(payload.targetTitle, 160),
+        folderName: clampString(payload.folderName || '', 80),
+        classId: clampString(payload.classId || '', 128),
+        className: clampString(payload.className || '', 120),
+        studentId: clampString(payload.studentId || '', 128),
+        studentName: clampString(payload.studentName || '', 120),
+        studentEmail: normEmail,
+        status: payload.status || 'pending',
+        sentDate: clampString(payload.sentDate || today, 20),
+        dueDate: clampString(payload.dueDate || '', 20),
+        openedAt: '',
+        completedAt: '',
+        resentCount: 0,
+        teacherNotes: clampString(payload.teacherNotes || '', 2000),
+        studentNote: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, existingTracking ? OperationType.UPDATE : OperationType.CREATE, `materialTrackings/${id}`);
+  }
+}
+
+export async function recordStudentMaterialProgress(
+  payload: {
+    existingTracking?: MaterialTrackingRecord;
+    teacherId: string;
+    targetKind: 'material' | 'folder' | 'link';
+    targetId: string;
+    targetTitle: string;
+    folderName?: string;
+    studentId?: string;
+    studentName?: string;
+    studentEmail: string;
+    status: 'in_progress' | 'completed';
+    studentNote?: string;
+  }
+) {
+  const normEmail = normalizeEmail(payload.studentEmail);
+  const nowIso = new Date().toISOString();
+  const id =
+    payload.existingTracking?.id ||
+    buildDeterministicTrackingId(payload.targetKind, payload.targetId, normEmail);
+
+  try {
+    if (payload.existingTracking) {
+      const nextOpenedAt = payload.existingTracking.openedAt || nowIso;
+      const nextCompletedAt =
+        payload.status === 'completed'
+          ? payload.existingTracking.completedAt || nowIso
+          : payload.existingTracking.completedAt || '';
+      await updateDoc(doc(db, 'materialTrackings', id), {
+        status: payload.status,
+        openedAt: nextOpenedAt,
+        completedAt: nextCompletedAt,
+        studentNote: clampString(payload.studentNote ?? payload.existingTracking.studentNote ?? '', 1000),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'materialTrackings', id), {
+        teacherId: clampString(payload.teacherId, 128),
+        targetKind: payload.targetKind,
+        targetId: clampString(payload.targetId, 128),
+        targetTitle: clampString(payload.targetTitle, 160),
+        folderName: clampString(payload.folderName || '', 80),
+        classId: '',
+        className: '',
+        studentId: clampString(payload.studentId || '', 128),
+        studentName: clampString(payload.studentName || '', 120),
+        studentEmail: normEmail,
+        status: payload.status,
+        sentDate: new Date().toISOString().slice(0, 10),
+        dueDate: '',
+        openedAt: nowIso,
+        completedAt: payload.status === 'completed' ? nowIso : '',
+        resentCount: 0,
+        teacherNotes: '',
+        studentNote: clampString(payload.studentNote || '', 1000),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      payload.existingTracking ? OperationType.UPDATE : OperationType.CREATE,
+      `materialTrackings/${id}`
+    );
+  }
+}
+
+export async function updateTeacherTrackingNotes(
+  trackingId: string,
+  teacherNotes: string,
+  status?: MaterialTrackingStatus,
+  role: UserRole = 'teacher'
+) {
+  const clean: Record<string, unknown> = {
+    teacherNotes: clampString(teacherNotes, 2000),
+    updatedAt: serverTimestamp(),
+  };
+  if (status) clean.status = status;
+  try {
+    await updateDoc(doc(db, 'materialTrackings', trackingId), clean);
+    await logAudit('UPDATE_TRACKING_NOTES', 'materialTracking', `Atualizou anotações do acompanhamento ${trackingId}`, trackingId, role);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `materialTrackings/${trackingId}`);
+  }
+}
+
+export async function resendMaterialTracking(
+  tracking: MaterialTrackingRecord,
+  senderName: string,
+  options?: { dueDate?: string; resetToPending?: boolean; note?: string },
+  role: UserRole = 'teacher'
+) {
+  const today = new Date().toISOString().slice(0, 10);
+  const nextCount = Math.min(100, Number(tracking.resentCount || 0) + 1);
+  const patch: Record<string, unknown> = {
+    sentDate: today,
+    resentCount: nextCount,
+    updatedAt: serverTimestamp(),
+  };
+  if (options?.dueDate !== undefined) patch.dueDate = clampString(options.dueDate, 20);
+  if (options?.resetToPending) patch.status = 'pending';
+  if (options?.note !== undefined) patch.teacherNotes = clampString(options.note, 2000);
+
+  try {
+    await updateDoc(doc(db, 'materialTrackings', tracking.id), patch);
+    await createNotification({
+      teacherId: tracking.teacherId,
+      recipientEmail: tracking.studentEmail,
+      type: 'material',
+      title: `Reenviado: ${tracking.targetTitle}`,
+      message: `${senderName} reenviou "${tracking.targetTitle}"${options?.dueDate ? ` · Prazo: ${options.dueDate}` : ''}.`,
+      linkView: 'student_materials',
+    });
+    await logAudit(
+      'RESEND_MATERIAL',
+      'materialTracking',
+      `Reenviou "${tracking.targetTitle}" para ${tracking.studentName || tracking.studentEmail}`,
+      tracking.id,
+      role
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `materialTrackings/${tracking.id}`);
+  }
+}
+
+export async function shareFolderWithRecipients(
+  teacherId: string,
+  payload: {
+    senderName: string;
+    folder: MaterialFolderRecord;
+    folderMaterials: MaterialRecord[];
+    folderLinks: ResourceLink[];
+    recipients: Array<{ id?: string; fullName: string; email: string }>;
+    classIdsToAppend?: string[];
+    className?: string;
+    sentDate?: string;
+    dueDate?: string;
+    teacherNotes?: string;
+    existingTrackings?: MaterialTrackingRecord[];
+  },
+  role: UserRole = 'teacher'
+) {
+  const normEmails = Array.from(
+    new Set(payload.recipients.map((r) => normalizeEmail(r.email)).filter(Boolean))
+  ).slice(0, 80);
+  const studentIds = Array.from(
+    new Set(payload.recipients.map((r) => r.id).filter(Boolean) as string[])
+  ).slice(0, 80);
+  const sentDate = clampString(payload.sentDate || new Date().toISOString().slice(0, 10), 20);
+  const dueDate = clampString(payload.dueDate || '', 20);
+
+  const mergedFolderEmails = Array.from(
+    new Set([...(payload.folder.sharedStudentEmails || []), ...normEmails])
+  ).slice(0, 80);
+  const mergedFolderClasses = Array.from(
+    new Set([...(payload.folder.sharedClassIds || []), ...(payload.classIdsToAppend || [])])
+  ).slice(0, 50);
+  const mergedFolderStudents = Array.from(
+    new Set([...(payload.folder.sharedStudentIds || []), ...studentIds])
+  ).slice(0, 80);
+
+  await updateMaterialFolder(
+    payload.folder.id,
+    {
+      sharedClassIds: mergedFolderClasses,
+      sharedStudentIds: mergedFolderStudents,
+      sharedStudentEmails: mergedFolderEmails,
+      sentDate,
+      dueDate,
+    },
+    role
+  );
+
+  // Sync access onto all materials inside this folder
+  for (const mat of payload.folderMaterials) {
+    const mergedMatEmails = Array.from(new Set([...(mat.studentEmails || []), ...normEmails])).slice(0, 80);
+    const mergedMatClasses = Array.from(
+      new Set([...(mat.assignedClassIds || []), ...(payload.classIdsToAppend || [])])
+    ).slice(0, 50);
+    const mergedMatStudents = Array.from(
+      new Set([...(mat.assignedStudentIds || []), ...studentIds])
+    ).slice(0, 80);
+    await updateMaterial(
+      mat.id,
+      {
+        studentEmails: mergedMatEmails,
+        assignedClassIds: mergedMatClasses,
+        assignedStudentIds: mergedMatStudents,
+        sentDate,
+      },
+      role
+    );
+  }
+
+  // Sync access onto all links inside this folder
+  for (const lnk of payload.folderLinks) {
+    const mergedLnkEmails = Array.from(new Set([...(lnk.studentEmails || []), ...normEmails])).slice(0, 80);
+    const mergedLnkClasses = Array.from(
+      new Set([...(lnk.assignedClassIds || []), ...(payload.classIdsToAppend || [])])
+    ).slice(0, 50);
+    await updateResourceLink(
+      lnk.id,
+      {
+        studentEmails: mergedLnkEmails,
+        assignedClassIds: mergedLnkClasses,
+      },
+      role
+    );
+  }
+
+  const existingList = payload.existingTrackings || [];
+  const findExisting = (kind: 'folder' | 'material' | 'link', targetId: string, email: string) =>
+    existingList.find(
+      (t) => t.targetKind === kind && t.targetId === targetId && normalizeEmail(t.studentEmail) === normalizeEmail(email)
+    );
+
+  // Create/update tracking records for each recipient (folder + items inside it)
+  for (const rec of payload.recipients.slice(0, 40)) {
+    const email = normalizeEmail(rec.email);
+    if (!email) continue;
+
+    await upsertMaterialTracking(
+      teacherId,
+      {
+        targetKind: 'folder',
+        targetId: payload.folder.id,
+        targetTitle: `Pasta: ${payload.folder.name}`,
+        folderName: payload.folder.name,
+        classId: payload.classIdsToAppend?.[0] || '',
+        className: payload.className || '',
+        studentId: rec.id || '',
+        studentName: rec.fullName,
+        studentEmail: email,
+        sentDate,
+        dueDate,
+        teacherNotes: payload.teacherNotes || '',
+      },
+      findExisting('folder', payload.folder.id, email)
+    );
+
+    for (const mat of payload.folderMaterials.slice(0, 20)) {
+      await upsertMaterialTracking(
+        teacherId,
+        {
+          targetKind: 'material',
+          targetId: mat.id,
+          targetTitle: mat.title,
+          folderName: payload.folder.name,
+          classId: payload.classIdsToAppend?.[0] || '',
+          className: payload.className || '',
+          studentId: rec.id || '',
+          studentName: rec.fullName,
+          studentEmail: email,
+          sentDate,
+          dueDate,
+          teacherNotes: payload.teacherNotes || '',
+        },
+        findExisting('material', mat.id, email)
+      );
+    }
+
+    for (const lnk of payload.folderLinks.slice(0, 20)) {
+      await upsertMaterialTracking(
+        teacherId,
+        {
+          targetKind: 'link',
+          targetId: lnk.id,
+          targetTitle: lnk.title,
+          folderName: payload.folder.name,
+          classId: payload.classIdsToAppend?.[0] || '',
+          className: payload.className || '',
+          studentId: rec.id || '',
+          studentName: rec.fullName,
+          studentEmail: email,
+          sentDate,
+          dueDate,
+          teacherNotes: payload.teacherNotes || '',
+        },
+        findExisting('link', lnk.id, email)
+      );
+    }
+
+    await createNotification({
+      teacherId,
+      recipientEmail: email,
+      type: 'material',
+      title: `Pasta compartilhada: ${payload.folder.name}`,
+      message: `${payload.senderName} compartilhou a pasta "${payload.folder.name}" com ${payload.folderMaterials.length} arquivo(s) e ${payload.folderLinks.length} link(s).`,
+      linkView: 'student_materials',
+    });
+  }
+
+  await logAudit(
+    'SHARE_FOLDER',
+    'folder',
+    `Compartilhou pasta "${payload.folder.name}" com ${normEmails.length} aluno(s)`,
+    payload.folder.id,
+    role
+  );
 }
 
 export async function dispatchMaterialAssignment(
@@ -598,14 +1000,19 @@ export async function dispatchMaterialAssignment(
     targetType: 'student' | 'students' | 'class';
     targetName: string;
     studentEmails: string[];
+    recipients?: Array<{ id?: string; fullName: string; email: string }>;
     classIdsToAppend?: string[];
     studentIdsToAppend?: string[];
+    sentDate?: string;
     dueDate?: string;
+    teacherNotes?: string;
+    existingTrackings?: MaterialTrackingRecord[];
   },
   role: UserRole = 'teacher'
 ) {
   const id = generateSafeId('mas');
   const normEmails = Array.from(new Set(payload.studentEmails.map(normalizeEmail).filter(Boolean))).slice(0, 80);
+  const sentDate = clampString(payload.sentDate || new Date().toISOString().slice(0, 10), 20);
   try {
     await setDoc(doc(db, 'materialAssignments', id), {
       teacherId,
@@ -637,9 +1044,45 @@ export async function dispatchMaterialAssignment(
         studentEmails: mergedEmails,
         assignedClassIds: mergedClasses,
         assignedStudentIds: mergedStudents,
+        sentDate,
       },
       role
     );
+
+    const existingList = payload.existingTrackings || [];
+    const recipientList =
+      payload.recipients && payload.recipients.length > 0
+        ? payload.recipients
+        : normEmails.map((em) => ({ id: '', fullName: em.split('@')[0], email: em }));
+
+    for (const rec of recipientList.slice(0, 40)) {
+      const em = normalizeEmail(rec.email);
+      if (!em) continue;
+      const existing = existingList.find(
+        (t) =>
+          t.targetKind === 'material' &&
+          t.targetId === payload.material.id &&
+          normalizeEmail(t.studentEmail) === em
+      );
+      await upsertMaterialTracking(
+        teacherId,
+        {
+          targetKind: 'material',
+          targetId: payload.material.id,
+          targetTitle: payload.material.title,
+          folderName: payload.material.folder || 'Geral',
+          classId: payload.classIdsToAppend?.[0] || '',
+          className: payload.targetType === 'class' ? payload.targetName : '',
+          studentId: rec.id || '',
+          studentName: rec.fullName,
+          studentEmail: em,
+          sentDate,
+          dueDate: payload.dueDate || '',
+          teacherNotes: payload.teacherNotes || '',
+        },
+        existing
+      );
+    }
 
     // Emit notifications to recipients
     for (const email of normEmails.slice(0, 15)) {

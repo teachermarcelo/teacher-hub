@@ -13,6 +13,7 @@ import {
   MaterialAssignment,
   MaterialFolderRecord,
   MaterialRecord,
+  MaterialTrackingRecord,
   MessageRecord,
   NotificationRecord,
   ResourceLink,
@@ -30,6 +31,7 @@ interface DataContextValue {
   lessons: LessonRecord[];
   materials: MaterialRecord[];
   folders: MaterialFolderRecord[];
+  materialTrackings: MaterialTrackingRecord[];
   materialAssignments: MaterialAssignment[];
   activities: ActivityRecord[];
   submissions: SubmissionRecord[];
@@ -54,6 +56,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [lessons, setLessons] = useState<LessonRecord[]>([]);
   const [materials, setMaterials] = useState<MaterialRecord[]>([]);
   const [folders, setFolders] = useState<MaterialFolderRecord[]>([]);
+  const [materialTrackings, setMaterialTrackings] = useState<MaterialTrackingRecord[]>([]);
   const [materialAssignments, setMaterialAssignments] = useState<MaterialAssignment[]>([]);
   const [activities, setActivities] = useState<ActivityRecord[]>([]);
   const [submissions, setSubmissions] = useState<SubmissionRecord[]>([]);
@@ -75,6 +78,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setLessons([]);
       setMaterials([]);
       setFolders([]);
+      setMaterialTrackings([]);
       setMaterialAssignments([]);
       setActivities([]);
       setSubmissions([]);
@@ -122,6 +126,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       bindCollection<LessonRecord>('lessons', query(collection(db, 'lessons')), setLessons);
       bindCollection<MaterialRecord>('materials', query(collection(db, 'materials')), setMaterials);
       bindCollection<MaterialFolderRecord>('folders', query(collection(db, 'folders')), setFolders);
+      bindCollection<MaterialTrackingRecord>('materialTrackings', query(collection(db, 'materialTrackings')), setMaterialTrackings);
       bindCollection<MaterialAssignment>('materialAssignments', query(collection(db, 'materialAssignments')), setMaterialAssignments);
       bindCollection<ActivityRecord>('activities', query(collection(db, 'activities')), setActivities);
       bindCollection<SubmissionRecord>('submissions', query(collection(db, 'submissions')), setSubmissions);
@@ -139,6 +144,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       bindCollection<ClassRoom>('classes', query(collection(db, 'classes'), where('studentEmails', 'array-contains', email)), setClasses);
       bindCollection<LessonRecord>('lessons', query(collection(db, 'lessons'), where('studentEmails', 'array-contains', email)), setLessons);
       bindCollection<MaterialRecord>('materials', query(collection(db, 'materials'), where('studentEmails', 'array-contains', email)), setMaterials);
+      bindCollection<MaterialFolderRecord>('folders', query(collection(db, 'folders'), where('sharedStudentEmails', 'array-contains', email)), setFolders);
+      bindCollection<MaterialTrackingRecord>('materialTrackings', query(collection(db, 'materialTrackings'), where('studentEmail', '==', email)), setMaterialTrackings);
       bindCollection<MaterialAssignment>('materialAssignments', query(collection(db, 'materialAssignments'), where('studentEmails', 'array-contains', email)), setMaterialAssignments);
       bindCollection<ActivityRecord>('activities', query(collection(db, 'activities'), where('studentEmails', 'array-contains', email)), setActivities);
       bindCollection<SubmissionRecord>('submissions', query(collection(db, 'submissions'), where('studentEmail', '==', email)), setSubmissions);
@@ -153,6 +160,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       bindCollection<LessonRecord>('lessons', query(collection(db, 'lessons'), where('teacherId', '==', uid)), setLessons);
       bindCollection<MaterialRecord>('materials', query(collection(db, 'materials'), where('teacherId', '==', uid)), setMaterials);
       bindCollection<MaterialFolderRecord>('folders', query(collection(db, 'folders'), where('teacherId', '==', uid)), setFolders);
+      bindCollection<MaterialTrackingRecord>('materialTrackings', query(collection(db, 'materialTrackings'), where('teacherId', '==', uid)), setMaterialTrackings);
       bindCollection<MaterialAssignment>('materialAssignments', query(collection(db, 'materialAssignments'), where('teacherId', '==', uid)), setMaterialAssignments);
       bindCollection<ActivityRecord>('activities', query(collection(db, 'activities'), where('teacherId', '==', uid)), setActivities);
       bindCollection<SubmissionRecord>('submissions', query(collection(db, 'submissions'), where('teacherId', '==', uid)), setSubmissions);
@@ -182,6 +190,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         lessons,
         materials,
         folders,
+        materialTrackings,
         materialAssignments,
         activities,
         submissions,

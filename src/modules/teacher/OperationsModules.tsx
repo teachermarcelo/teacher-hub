@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Calendar as CalendarIcon,
+  CalendarPlus,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -19,11 +21,14 @@ import {
   Repeat,
   RotateCcw,
   Save,
+  Search,
   Send,
+  Share2,
   Sparkles,
   Trash2,
   Upload,
   UserCheck,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -61,9 +66,18 @@ import {
   updateStudent,
   uploadFileToStorage,
 } from '../../services/firestoreService';
-import { FinancialRecord, LessonRecord } from '../../types/lms';
+import { FinancialRecord, LessonRecord, StudentRecord } from '../../types/lms';
 import { AvatarBadge } from '../../components/AvatarBadge';
-import { exportToCsv, formatCurrencyBRL, formatDateBR, sanitizeUrl } from '../../utils/security';
+import {
+  buildWhatsAppUrl,
+  downloadLessonIcs,
+  downloadScheduleCollectionIcs,
+  exportToCsv,
+  formatCurrencyBRL,
+  formatDateBR,
+  normalizeEmail,
+  sanitizeUrl,
+} from '../../utils/security';
 
 const WEEKDAYS = [
   { idx: 0, label: 'Dom' },
@@ -99,15 +113,19 @@ export const LessonsCalendarModule: React.FC<{
   const { notify, confirmAction } = useToast();
   const role = isSuperAdmin || adminMode ? 'admin' : 'teacher';
 
-  const [displayMode, setDisplayMode] = useState<'list' | 'calendar'>(
-    viewMode === 'calendar' ? 'calendar' : 'list'
+  const [displayMode, setDisplayMode] = useState<'by_student' | 'list' | 'calendar'>(
+    viewMode === 'calendar' ? 'calendar' : 'by_student'
   );
+  const [searchTerm, setSearchTerm] = useState('');
+  const [filterStudentId, setFilterStudentId] = useState('all');
   const [filterClassId, setFilterClassId] = useState('all');
   const [filterType, setFilterType] = useState<'all' | 'single' | 'weekly_fixed' | 'scheduled_program'>('all');
   const [filterStatus, setFilterStatus] = useState<'all' | LessonRecord['status']>('all');
+  const [expandedStudentIds, setExpandedStudentIds] = useState<string[]>([]);
 
   // Interactive Monthly Calendar state
   const today = new Date();
+  const todayIso = today.toISOString().slice(0, 10);
   const [calYear, setCalYear] = useState(today.getFullYear());
   const [calMonth, setCalMonth] = useState(today.getMonth());
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
@@ -115,7 +133,18 @@ export const LessonsCalendarModule: React.FC<{
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<LessonRecord | null>(null);
   const [attendanceLesson, setAttendanceLesson] = useState<LessonRecord | null>(null);
+  const [shareModal, setShareModal] = useState<{
+    title: string;
+    phone?: string;
+    message: string;
+    lessonsForIcs: LessonRecord[];
+    icsLabel: string;
+  } | null>(null);
+  const [copiedShare, setCopiedShare] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  // Student picker search inside modal
+  const [studentPickerQuery, setStudentPickerQuery] = useState('');
 
   // Inline quick link + quick material upload inside lesson modal
   const [quickLinkOpen, setQuickLinkOpen] = useState(false);
@@ -126,9 +155,11 @@ export const LessonsCalendarModule: React.FC<{
 
   const [form, setForm] = useState({
     teacherId: firebaseUser?.uid || '',
+    targetMode: 'students' as 'students' | 'class' | 'all_students',
+    selectedStudentIds: [] as string[],
     title: '',
     classId: '',
-    date: new Date().toISOString().slice(0, 10),
+    date: todayIso,
     time: '19:00',
     durationMin: 60,
     topic: '',
@@ -143,7 +174,20 @@ export const LessonsCalendarModule: React.FC<{
     status: 'scheduled' as LessonRecord['status'],
   });
 
-  const activeClasses = useMemo(() => classes.filter((c) => !c.deleted), [classes]);
+  const activeStudents = useMemo(
+    () =>
+      students
+        .filter((s) => !s.deleted)
+        .sort((a, b) => a.fullName.localeCompare(b.fullName, 'pt-BR')),
+    [students]
+  );
+  const activeClasses = useMemo(
+    () =>
+      classes
+        .filter((c) => !c.deleted)
+        .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
+    [classes]
+  );
   const activeMaterials = useMemo(() => materials.filter((m) => !m.deleted && m.status === 'active'), [materials]);
   const activeLinks = useMemo(() => links.filter((l) => !l.deleted && l.status === 'active'), [links]);
   const activeActivities = useMemo(() => activities.filter((a) => !a.deleted), [activities]);
@@ -152,20 +196,107 @@ export const LessonsCalendarModule: React.FC<{
     [profiles]
   );
 
-  const activeLessons = useMemo(
-    () =>
-      lessons
-        .filter((l) => !l.deleted)
-        .filter((l) => (filterClassId === 'all' ? true : l.classId === filterClassId))
-        .filter((l) => (filterType === 'all' ? true : (l.scheduleType || 'single') === filterType))
-        .filter((l) => (filterStatus === 'all' ? true : l.status === filterStatus))
-        .sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`)),
-    [lessons, filterClassId, filterType, filterStatus]
-  );
+  // Resolve all StudentRecord[] belonging to a lesson (via studentIds, studentEmails, or classId)
+  const resolveLessonStudents = (l: LessonRecord): StudentRecord[] => {
+    const idSet = new Set(l.studentIds || []);
+    const emailSet = new Set((l.studentEmails || []).map(normalizeEmail));
+    return activeStudents.filter(
+      (st) =>
+        idSet.has(st.id) ||
+        emailSet.has(normalizeEmail(st.studentEmail || st.email)) ||
+        (l.classId && (st.classIds || []).includes(l.classId))
+    );
+  };
+
+  const activeLessons = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return lessons
+      .filter((l) => !l.deleted)
+      .filter((l) => {
+        if (filterStudentId === 'all') return true;
+        const st = activeStudents.find((s) => s.id === filterStudentId);
+        if (!st) return true;
+        const email = normalizeEmail(st.studentEmail || st.email);
+        return (
+          (l.studentIds || []).includes(st.id) ||
+          (l.studentEmails || []).map(normalizeEmail).includes(email) ||
+          Boolean(l.classId && (st.classIds || []).includes(l.classId))
+        );
+      })
+      .filter((l) => (filterClassId === 'all' ? true : l.classId === filterClassId))
+      .filter((l) => (filterType === 'all' ? true : (l.scheduleType || 'single') === filterType))
+      .filter((l) => (filterStatus === 'all' ? true : l.status === filterStatus))
+      .filter((l) => {
+        if (!q) return true;
+        const stNames = (l.studentNames || []).join(' ').toLowerCase();
+        return (
+          l.title.toLowerCase().includes(q) ||
+          (l.topic || '').toLowerCase().includes(q) ||
+          (l.className || '').toLowerCase().includes(q) ||
+          stNames.includes(q) ||
+          (l.studentEmails || []).some((em) => em.toLowerCase().includes(q))
+        );
+      })
+      .sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`));
+  }, [lessons, activeStudents, searchTerm, filterStudentId, filterClassId, filterType, filterStatus]);
 
   const visibleLessons = useMemo(
     () => (selectedDate && displayMode === 'calendar' ? activeLessons.filter((l) => l.date === selectedDate) : activeLessons),
     [activeLessons, selectedDate, displayMode]
+  );
+
+  // Per-student organized groups (always shows ALL matching active students so none are ever lost)
+  const studentGroups = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    const filteredStudents = activeStudents
+      .filter((st) => (filterStudentId === 'all' ? true : st.id === filterStudentId))
+      .filter((st) => (filterClassId === 'all' ? true : (st.classIds || []).includes(filterClassId)))
+      .filter((st) => {
+        if (!q) return true;
+        const hasMatchingLesson = activeLessons.some((l) => {
+          const em = normalizeEmail(st.studentEmail || st.email);
+          return (
+            (l.studentIds || []).includes(st.id) ||
+            (l.studentEmails || []).map(normalizeEmail).includes(em) ||
+            Boolean(l.classId && (st.classIds || []).includes(l.classId))
+          );
+        });
+        return (
+          st.fullName.toLowerCase().includes(q) ||
+          st.email.toLowerCase().includes(q) ||
+          st.course.toLowerCase().includes(q) ||
+          hasMatchingLesson
+        );
+      });
+
+    return filteredStudents.map((st) => {
+      const em = normalizeEmail(st.studentEmail || st.email);
+      const stLessons = activeLessons.filter(
+        (l) =>
+          (l.studentIds || []).includes(st.id) ||
+          (l.studentEmails || []).map(normalizeEmail).includes(em) ||
+          Boolean(l.classId && (st.classIds || []).includes(l.classId))
+      );
+      const upcoming = stLessons.filter((l) => l.status === 'scheduled' && l.date >= todayIso);
+      const fixedSeries = stLessons.filter((l) => l.scheduleType === 'weekly_fixed' && l.status === 'scheduled');
+      const fixedDayIndices = Array.from(
+        new Set(fixedSeries.flatMap((l) => l.recurrenceDays || []))
+      ).sort((a, b) => a - b);
+      const fixedTimes = Array.from(new Set(fixedSeries.map((l) => l.time))).slice(0, 2);
+
+      return {
+        student: st,
+        lessons: stLessons,
+        upcoming,
+        fixedDayIndices,
+        fixedTimes,
+      };
+    });
+  }, [activeStudents, activeLessons, searchTerm, filterStudentId, filterClassId, todayIso]);
+
+  const unlinkedLessons = useMemo(
+    () => activeLessons.filter((l) => resolveLessonStudents(l).length === 0),
+    [activeLessons, activeStudents]
   );
 
   // Build calendar grid cells for (calYear, calMonth)
@@ -185,22 +316,129 @@ export const LessonsCalendarModule: React.FC<{
     return cells;
   }, [calYear, calMonth, activeLessons]);
 
-  const openCreate = (presetDate?: string) => {
+  const formatRecurrenceDays = (days?: number[]) => {
+    if (!days || days.length === 0) return '';
+    return days
+      .slice()
+      .sort((a, b) => a - b)
+      .map((idx) => WEEKDAYS.find((w) => w.idx === idx)?.label || '')
+      .filter(Boolean)
+      .join(', ');
+  };
+
+  const buildLessonWhatsAppText = (l: LessonRecord) => {
+    const linkedStudents = resolveLessonStudents(l);
+    const attachedMats = activeMaterials.filter((m) => (l.materialIds || []).includes(m.id));
+    const attachedLinks = activeLinks.filter((lnk) => (l.linkIds || []).includes(lnk.id));
+    const daysText = formatRecurrenceDays(l.recurrenceDays);
+
+    const lines = [
+      `📚 *${l.title}*`,
+      l.scheduleType === 'weekly_fixed'
+        ? `🔁 *Aula Semanal Fixa*${daysText ? ` (${daysText})` : ''}`
+        : l.scheduleType === 'scheduled_program'
+          ? `✨ *Aula Programada*`
+          : `📅 *Agendamento de Aula*`,
+      `🗓️ Data: ${formatDateBR(l.date)} às ${l.time} (${l.durationMin} min)`,
+      linkedStudents.length > 0
+        ? `👤 Aluno(s): ${linkedStudents.map((s) => s.fullName).join(', ')}`
+        : l.className
+          ? `👥 Turma: ${l.className}`
+          : '',
+      l.topic ? `🎯 Tema: ${l.topic}` : '',
+      l.meetingUrl ? `🎥 Link da sala: ${l.meetingUrl}` : '',
+      attachedMats.length > 0 ? `📎 Materiais: ${attachedMats.map((m) => m.title).join(', ')}` : '',
+      attachedLinks.length > 0 ? `🔗 Links:\n${attachedLinks.map((lnk) => `• ${lnk.title}: ${lnk.url}`).join('\n')}` : '',
+      l.notes ? `📝 Observações: ${l.notes}` : '',
+      `\n— Enviado via Teacher Hub Pro`,
+    ].filter(Boolean);
+
+    return lines.join('\n');
+  };
+
+  const openShareLesson = (l: LessonRecord) => {
+    const linkedStudents = resolveLessonStudents(l);
+    const phone = linkedStudents.length === 1 ? linkedStudents[0].whatsapp || linkedStudents[0].phone : undefined;
+    setCopiedShare(false);
+    setShareModal({
+      title: `Compartilhar Aula — ${l.title}`,
+      phone,
+      message: buildLessonWhatsAppText(l),
+      lessonsForIcs: [l],
+      icsLabel: l.title,
+    });
+  };
+
+  const openShareStudentSchedule = (st: StudentRecord, stLessons: LessonRecord[]) => {
+    const upcoming = stLessons.filter((l) => l.status !== 'cancelled' && l.date >= todayIso);
+    const list = upcoming.length > 0 ? upcoming : stLessons.slice(-8);
+    const fixedDays = Array.from(
+      new Set(list.filter((l) => l.scheduleType === 'weekly_fixed').flatMap((l) => l.recurrenceDays || []))
+    ).sort((a, b) => a - b);
+
+    const lines = [
+      `Olá *${st.fullName}*! 👋`,
+      `Segue sua *Agenda de Aulas* atualizada:`,
+      fixedDays.length > 0 ? `🔁 *Horário Semanal Fixo:* ${formatRecurrenceDays(fixedDays)}` : '',
+      '',
+      ...list.slice(0, 12).map((l) => {
+        const badge = l.scheduleType === 'weekly_fixed' ? ' [Fixa]' : '';
+        return `• ${formatDateBR(l.date)} às ${l.time} — *${l.title}*${badge}${l.meetingUrl ? `\n  🎥 ${l.meetingUrl}` : ''}`;
+      }),
+      list.length === 0 ? '• Nenhuma aula agendada no momento.' : '',
+      '',
+      'Qualquer dúvida para reagendar, me avise por aqui! 📚',
+    ].filter((x) => x !== undefined);
+
+    setCopiedShare(false);
+    setShareModal({
+      title: `Compartilhar Agenda de ${st.fullName}`,
+      phone: st.whatsapp || st.phone,
+      message: lines.join('\n').trim(),
+      lessonsForIcs: list,
+      icsLabel: st.fullName,
+    });
+  };
+
+  const openCreate = (opts?: {
+    presetDate?: string;
+    presetStudentIds?: string[];
+    presetClassId?: string;
+    presetScheduleType?: 'single' | 'weekly_fixed' | 'scheduled_program';
+  }) => {
     setEditing(null);
     setQuickLinkOpen(false);
     setQuickLinkTitle('');
     setQuickLinkUrl('');
+    setStudentPickerQuery('');
+
+    const hasPresetStudents = Boolean(opts?.presetStudentIds && opts.presetStudentIds.length > 0);
+    const hasPresetClass = Boolean(opts?.presetClassId);
+    const defaultTargetMode: 'students' | 'class' | 'all_students' = hasPresetStudents
+      ? 'students'
+      : hasPresetClass
+        ? 'class'
+        : activeStudents.length > 0
+          ? 'students'
+          : 'class';
+
+    const presetStudent = hasPresetStudents
+      ? activeStudents.find((s) => s.id === opts?.presetStudentIds?.[0])
+      : null;
+
     setForm({
       teacherId: firebaseUser?.uid || '',
-      title: '',
-      classId: activeClasses[0]?.id || '',
-      date: presetDate || new Date().toISOString().slice(0, 10),
+      targetMode: defaultTargetMode,
+      selectedStudentIds: opts?.presetStudentIds || (defaultTargetMode === 'students' && activeStudents[0] ? [activeStudents[0].id] : []),
+      title: presetStudent ? `Aula — ${presetStudent.fullName}` : '',
+      classId: opts?.presetClassId || '',
+      date: opts?.presetDate || todayIso,
       time: '19:00',
       durationMin: 60,
       topic: '',
       meetingUrl: '',
       notes: '',
-      scheduleType: 'single',
+      scheduleType: opts?.presetScheduleType || 'single',
       recurrenceDays: [1, 3],
       weeksCount: 4,
       materialIds: [],
@@ -214,8 +452,13 @@ export const LessonsCalendarModule: React.FC<{
   const openEdit = (l: LessonRecord) => {
     setEditing(l);
     setQuickLinkOpen(false);
+    setStudentPickerQuery('');
+    const resolved = resolveLessonStudents(l);
+    const mode: 'students' | 'class' | 'all_students' = l.classId ? 'class' : 'students';
     setForm({
       teacherId: l.teacherId || firebaseUser?.uid || '',
+      targetMode: mode,
+      selectedStudentIds: l.studentIds && l.studentIds.length > 0 ? l.studentIds : resolved.map((s) => s.id),
       title: l.title,
       classId: l.classId || '',
       date: l.date,
@@ -233,6 +476,55 @@ export const LessonsCalendarModule: React.FC<{
       status: l.status,
     });
     setModalOpen(true);
+  };
+
+  const resolveFormRecipients = () => {
+    if (form.targetMode === 'all_students') {
+      return {
+        classId: '',
+        className: 'Todos os Alunos',
+        studentIds: activeStudents.map((s) => s.id),
+        studentNames: activeStudents.map((s) => s.fullName),
+        studentEmails: activeStudents.map((s) => normalizeEmail(s.studentEmail || s.email)),
+      };
+    }
+    if (form.targetMode === 'class') {
+      const cls = activeClasses.find((c) => c.id === form.classId);
+      const classStudents = cls
+        ? activeStudents.filter(
+            (s) =>
+              (cls.studentIds || []).includes(s.id) ||
+              (s.classIds || []).includes(cls.id) ||
+              (cls.studentEmails || []).map(normalizeEmail).includes(normalizeEmail(s.studentEmail || s.email))
+          )
+        : [];
+      const emails = Array.from(
+        new Set([
+          ...(cls?.studentEmails || []).map(normalizeEmail),
+          ...classStudents.map((s) => normalizeEmail(s.studentEmail || s.email)),
+        ])
+      ).filter(Boolean);
+      return {
+        classId: cls?.id || '',
+        className: cls?.name || 'Individual',
+        studentIds: classStudents.map((s) => s.id),
+        studentNames: classStudents.map((s) => s.fullName),
+        studentEmails: emails,
+      };
+    }
+    const picked = activeStudents.filter((s) => form.selectedStudentIds.includes(s.id));
+    return {
+      classId: '',
+      className:
+        picked.length === 1
+          ? `Individual — ${picked[0].fullName}`
+          : picked.length > 1
+            ? `${picked.length} alunos`
+            : 'Individual',
+      studentIds: picked.map((s) => s.id),
+      studentNames: picked.map((s) => s.fullName),
+      studentEmails: picked.map((s) => normalizeEmail(s.studentEmail || s.email)).filter(Boolean),
+    };
   };
 
   const handleDuplicateLesson = async (l: LessonRecord) => {
@@ -255,6 +547,8 @@ export const LessonsCalendarModule: React.FC<{
         materialIds: l.materialIds || [],
         linkIds: l.linkIds || [],
         activityIds: l.activityIds || [],
+        studentIds: l.studentIds || [],
+        studentNames: l.studentNames || [],
         studentEmails: l.studentEmails || [],
         presentStudentIds: [],
         status: 'scheduled',
@@ -271,22 +565,22 @@ export const LessonsCalendarModule: React.FC<{
       notify('error', 'URL inválida. Use http:// ou https://');
       return;
     }
-    const cls = activeClasses.find((c) => c.id === form.classId);
+    const rec = resolveFormRecipients();
     const id = await createResourceLink(
       form.teacherId || firebaseUser.uid,
       {
-        collectionName: cls?.name || 'Aulas',
-        folder: cls?.name || 'Aulas',
+        collectionName: rec.className || 'Aulas',
+        folder: rec.className || 'Aulas',
         title: quickLinkTitle.trim(),
         url: safe,
         description: `Anexado à aula "${form.title || 'Nova Aula'}".`,
         category: 'Aula',
         icon: 'globe',
-        classId: cls?.id || '',
-        className: cls?.name || '',
-        assignedClassIds: cls ? [cls.id] : [],
-        targetLabel: cls ? `Turma ${cls.name}` : 'Todos os alunos',
-        studentEmails: cls?.studentEmails || [],
+        classId: rec.classId,
+        className: rec.className,
+        assignedClassIds: rec.classId ? [rec.classId] : [],
+        targetLabel: rec.className || 'Todos os alunos',
+        studentEmails: rec.studentEmails,
         orderIndex: activeLinks.length + 1,
         status: 'active',
       },
@@ -302,7 +596,7 @@ export const LessonsCalendarModule: React.FC<{
   const handleQuickUploadMaterial = async (files: FileList | null) => {
     if (!firebaseUser || !files || files.length === 0) return;
     setUploadingQuickMat(true);
-    const cls = activeClasses.find((c) => c.id === form.classId);
+    const rec = resolveFormRecipients();
     const createdIds: string[] = [];
     try {
       for (const file of Array.from(files)) {
@@ -318,15 +612,15 @@ export const LessonsCalendarModule: React.FC<{
             fileName: file.name,
             fileType: normalizedExt,
             fileSizeKb: Math.max(1, Math.round(file.size / 1024)),
-            folder: cls?.name || 'Aulas',
+            folder: rec.className || 'Aulas',
             category: 'Apostila',
             version: 1,
             storageUrl,
             inlinePreview,
             accessLevel: 'class',
-            assignedClassIds: cls ? [cls.id] : [],
-            assignedStudentIds: cls ? cls.studentIds || [] : [],
-            studentEmails: cls ? cls.studentEmails || [] : [],
+            assignedClassIds: rec.classId ? [rec.classId] : [],
+            assignedStudentIds: rec.studentIds,
+            studentEmails: rec.studentEmails,
             status: 'active',
           },
           role
@@ -348,28 +642,44 @@ export const LessonsCalendarModule: React.FC<{
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!firebaseUser || !form.title.trim()) return;
-    const cls = activeClasses.find((c) => c.id === form.classId);
+    const rec = resolveFormRecipients();
+    if (form.targetMode === 'students' && rec.studentIds.length === 0) {
+      notify('error', 'Selecione pelo menos um aluno (ou escolha Turma / Todos os Alunos).');
+      return;
+    }
+    if (form.targetMode === 'class' && !rec.classId) {
+      notify('error', 'Selecione uma turma.');
+      return;
+    }
     const ownerUid = adminMode && form.teacherId ? form.teacherId : firebaseUser.uid;
     const safeMeet = form.meetingUrl ? sanitizeUrl(form.meetingUrl) || '' : '';
-    const studentEmails = cls?.studentEmails || editing?.studentEmails || [];
 
     setSaving(true);
     try {
       // Sync student access on attached materials and links so students can open them
-      if (cls && studentEmails.length > 0) {
+      if (rec.studentEmails.length > 0) {
         for (const mid of form.materialIds) {
           const mat = activeMaterials.find((m) => m.id === mid);
           if (mat) {
-            const mergedEmails = Array.from(new Set([...(mat.studentEmails || []), ...studentEmails]));
-            const mergedClasses = Array.from(new Set([...(mat.assignedClassIds || []), cls.id]));
-            await updateMaterial(mat.id, { studentEmails: mergedEmails, assignedClassIds: mergedClasses }, role);
+            const mergedEmails = Array.from(new Set([...(mat.studentEmails || []), ...rec.studentEmails]));
+            const mergedClasses = rec.classId
+              ? Array.from(new Set([...(mat.assignedClassIds || []), rec.classId]))
+              : mat.assignedClassIds || [];
+            const mergedStudents = Array.from(new Set([...(mat.assignedStudentIds || []), ...rec.studentIds]));
+            await updateMaterial(
+              mat.id,
+              { studentEmails: mergedEmails, assignedClassIds: mergedClasses, assignedStudentIds: mergedStudents },
+              role
+            );
           }
         }
         for (const lid of form.linkIds) {
           const lnk = activeLinks.find((l) => l.id === lid);
           if (lnk) {
-            const mergedEmails = Array.from(new Set([...(lnk.studentEmails || []), ...studentEmails]));
-            const mergedClasses = Array.from(new Set([...(lnk.assignedClassIds || []), cls.id]));
+            const mergedEmails = Array.from(new Set([...(lnk.studentEmails || []), ...rec.studentEmails]));
+            const mergedClasses = rec.classId
+              ? Array.from(new Set([...(lnk.assignedClassIds || []), rec.classId]))
+              : lnk.assignedClassIds || [];
             await updateResourceLink(lnk.id, { studentEmails: mergedEmails, assignedClassIds: mergedClasses }, role);
           }
         }
@@ -379,8 +689,8 @@ export const LessonsCalendarModule: React.FC<{
         await updateLesson(
           editing.id,
           {
-            classId: form.classId,
-            className: cls?.name || 'Individual',
+            classId: rec.classId,
+            className: rec.className,
             title: form.title,
             date: form.date,
             time: form.time,
@@ -393,7 +703,9 @@ export const LessonsCalendarModule: React.FC<{
             materialIds: form.materialIds,
             linkIds: form.linkIds,
             activityIds: form.activityIds,
-            studentEmails,
+            studentIds: rec.studentIds,
+            studentNames: rec.studentNames,
+            studentEmails: rec.studentEmails,
             status: form.status,
           },
           role
@@ -403,8 +715,8 @@ export const LessonsCalendarModule: React.FC<{
         const ids = await createRecurringLessons(
           ownerUid,
           {
-            classId: form.classId,
-            className: cls?.name || 'Individual',
+            classId: rec.classId,
+            className: rec.className,
             title: form.title,
             date: form.date,
             time: form.time,
@@ -416,7 +728,9 @@ export const LessonsCalendarModule: React.FC<{
             materialIds: form.materialIds,
             linkIds: form.linkIds,
             activityIds: form.activityIds,
-            studentEmails,
+            studentIds: rec.studentIds,
+            studentNames: rec.studentNames,
+            studentEmails: rec.studentEmails,
             presentStudentIds: [],
             status: form.status,
           },
@@ -424,13 +738,17 @@ export const LessonsCalendarModule: React.FC<{
           form.weeksCount,
           role
         );
-        notify('success', `Série semanal fixa criada (${ids.length} aulas)`, 'Todos os materiais e links conectados foram sincronizados.');
+        notify(
+          'success',
+          `Série semanal fixa criada (${ids.length} aulas)`,
+          `Vinculada a ${rec.studentNames.length || 1} aluno(s) e pronta para compartilhar no WhatsApp.`
+        );
       } else {
         await createLesson(
           ownerUid,
           {
-            classId: form.classId,
-            className: cls?.name || 'Individual',
+            classId: rec.classId,
+            className: rec.className,
             title: form.title,
             date: form.date,
             time: form.time,
@@ -444,7 +762,9 @@ export const LessonsCalendarModule: React.FC<{
             materialIds: form.materialIds,
             linkIds: form.linkIds,
             activityIds: form.activityIds,
-            studentEmails,
+            studentIds: rec.studentIds,
+            studentNames: rec.studentNames,
+            studentEmails: rec.studentEmails,
             presentStudentIds: [],
             status: form.status,
           },
@@ -452,7 +772,7 @@ export const LessonsCalendarModule: React.FC<{
         );
         notify(
           'success',
-          form.scheduleType === 'scheduled_program' ? 'Aula programada salva' : 'Aula agendada no calendário'
+          form.scheduleType === 'scheduled_program' ? 'Aula programada salva' : 'Aula agendada com sucesso'
         );
       }
       setModalOpen(false);
@@ -501,11 +821,12 @@ export const LessonsCalendarModule: React.FC<{
     notify('success', `${sameSeries.length} aulas da série movidas para Lixeira`);
   };
 
-  const getScheduleBadge = (type?: LessonRecord['scheduleType']) => {
+  const getScheduleBadge = (type?: LessonRecord['scheduleType'], days?: number[]) => {
     if (type === 'weekly_fixed') {
+      const dTxt = formatRecurrenceDays(days);
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-500 text-[10px] font-bold">
-          <Repeat className="w-3 h-3" /> Semanal Fixa
+          <Repeat className="w-3 h-3" /> Semanal Fixa{dTxt ? ` · ${dTxt}` : ''}
         </span>
       );
     }
@@ -523,6 +844,140 @@ export const LessonsCalendarModule: React.FC<{
     );
   };
 
+  const renderLessonRow = (l: LessonRecord, compact = false) => {
+    const attachedMats = activeMaterials.filter((m) => (l.materialIds || []).includes(m.id));
+    const attachedLinks = activeLinks.filter((lnk) => (l.linkIds || []).includes(lnk.id));
+    const attachedActs = activeActivities.filter((a) => (l.activityIds || []).includes(a.id));
+    const teacherName = profiles.find((p) => p.uid === l.teacherId)?.displayName;
+    const linkedStudents = resolveLessonStudents(l);
+
+    return (
+      <div key={l.id} className={`${compact ? 'p-3' : 'p-4'} flex flex-col lg:flex-row lg:items-center justify-between gap-3`}>
+        <div className="flex items-start gap-3.5 min-w-0">
+          <div className="px-3 py-2 rounded-xl bg-violet-600/15 text-violet-600 dark:text-violet-300 text-center shrink-0 min-w-[92px]">
+            <div className="text-[11px] font-bold tabular-nums">{formatDateBR(l.date)}</div>
+            <div className="text-sm font-extrabold tabular-nums">{l.time}</div>
+          </div>
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm font-bold truncate">{l.title}</p>
+              {getScheduleBadge(l.scheduleType, l.recurrenceDays)}
+              <span
+                className={`text-[10px] font-bold uppercase ${
+                  l.status === 'completed'
+                    ? 'text-emerald-500'
+                    : l.status === 'cancelled'
+                      ? 'text-rose-500'
+                      : 'text-amber-500'
+                }`}
+              >
+                {l.status === 'completed' ? 'Realizada' : l.status === 'cancelled' ? 'Cancelada' : 'Agendada'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 truncate">
+              {l.className || 'Individual'} · {l.durationMin} min · {l.topic || 'Sem tópico'}
+              {adminMode && teacherName ? ` · Prof. ${teacherName}` : ''}
+            </p>
+            {!compact && linkedStudents.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                {linkedStudents.slice(0, 5).map((st) => (
+                  <span
+                    key={st.id}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#1B2242] text-slate-700 dark:text-slate-200 text-[10px] font-semibold"
+                  >
+                    {st.fullName} ({st.cefrLevel})
+                  </span>
+                ))}
+                {linkedStudents.length > 5 && (
+                  <span className="text-[10px] text-slate-400 font-semibold">+{linkedStudents.length - 5} aluno(s)</span>
+                )}
+              </div>
+            )}
+            {(attachedMats.length > 0 || attachedLinks.length > 0 || attachedActs.length > 0) && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                {attachedMats.map((m) => (
+                  <span key={m.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/10 text-violet-500 text-[11px] font-medium">
+                    <FolderOpen className="w-3 h-3" /> {m.title}
+                  </span>
+                ))}
+                {attachedLinks.map((lnk) => (
+                  <a
+                    key={lnk.id}
+                    href={lnk.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-500 text-[11px] font-medium hover:underline"
+                  >
+                    <Link2 className="w-3 h-3" /> {lnk.title}
+                  </a>
+                ))}
+                {attachedActs.map((act) => (
+                  <span key={act.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-500 text-[11px] font-medium">
+                    <FileCheck2 className="w-3 h-3" /> {act.title}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            onClick={() => openShareLesson(l)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 text-xs font-semibold"
+            title="Compartilhar no WhatsApp ou Agenda"
+          >
+            <Share2 className="w-3.5 h-3.5" /> WhatsApp
+          </button>
+          <button
+            onClick={() => {
+              downloadLessonIcs(l);
+              notify('success', 'Arquivo de agenda (.ics) baixado');
+            }}
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-sky-500/15 text-sky-500 hover:bg-sky-500/25 text-xs font-semibold"
+            title="Exportar para Agenda (.ics)"
+          >
+            <CalendarPlus className="w-3.5 h-3.5" /> .ics
+          </button>
+          {l.meetingUrl && (
+            <a
+              href={l.meetingUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600/15 text-blue-500 text-xs font-semibold"
+            >
+              Sala <ExternalLink className="w-3 h-3" />
+            </a>
+          )}
+          <button
+            onClick={() => setAttendanceLesson(l)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-violet-600/15 text-violet-500 text-xs font-semibold"
+          >
+            <UserCheck className="w-3.5 h-3.5" /> ({l.presentStudentIds?.length || 0})
+          </button>
+          <button onClick={() => handleDuplicateLesson(l)} className="p-1.5 text-slate-400 hover:text-sky-500" title="Duplicar">
+            <Copy className="w-4 h-4" />
+          </button>
+          <button onClick={() => openEdit(l)} className="p-1.5 text-slate-400 hover:text-blue-500" title="Editar">
+            <Edit3 className="w-4 h-4" />
+          </button>
+          <button onClick={() => handleRemoveLesson(l)} className="p-1.5 text-slate-400 hover:text-rose-500" title="Remover aula">
+            <Trash2 className="w-4 h-4" />
+          </button>
+          {l.seriesId && (
+            <button
+              onClick={() => handleRemoveSeries(l.seriesId!)}
+              className="px-2 py-1 rounded-lg text-[10px] font-semibold bg-rose-500/10 text-rose-500 hover:bg-rose-500/20"
+              title="Remover toda a série semanal"
+            >
+              Remover série
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -532,15 +987,23 @@ export const LessonsCalendarModule: React.FC<{
               ? 'Admin — Gestão Global de Aulas & Agenda'
               : displayMode === 'calendar'
                 ? 'Calendário Interativo de Aulas'
-                : 'Gestão de Aulas, Recorrência e Chamada'}
+                : 'Aulas Organizadas por Aluno & Agenda'}
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Crie aulas semanais fixas, programadas ou avulsas conectadas diretamente aos materiais, links e atividades da plataforma.
+            Todos os {activeStudents.length} alunos visíveis com organização individual por datas, aulas semanais fixas e envio rápido para WhatsApp ou Agenda (.ics).
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-[#131830] border border-slate-200 dark:border-slate-800">
+            <button
+              onClick={() => setDisplayMode('by_student')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                displayMode === 'by_student' ? 'bg-violet-600 text-white' : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" /> Por Aluno
+            </button>
             <button
               onClick={() => setDisplayMode('list')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
@@ -560,7 +1023,7 @@ export const LessonsCalendarModule: React.FC<{
           </div>
 
           <button
-            onClick={() => openCreate(selectedDate || undefined)}
+            onClick={() => openCreate({ presetDate: selectedDate || undefined })}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-sm font-semibold shadow-md shadow-violet-600/20"
           >
             <Plus className="w-4 h-4" /> Criar Aula
@@ -568,14 +1031,38 @@ export const LessonsCalendarModule: React.FC<{
         </div>
       </div>
 
-      {/* Filter bar */}
+      {/* Filter & Search bar */}
       <div className="flex flex-wrap items-center gap-2.5">
+        <div className="relative min-w-[200px] flex-1 max-w-xs">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+            placeholder="Buscar aluno, aula ou tema..."
+            className="w-full pl-9 pr-3 py-2 text-xs rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-800"
+          />
+        </div>
+
+        <select
+          value={filterStudentId}
+          onChange={(e) => setFilterStudentId(e.target.value)}
+          className="px-3 py-2 text-xs font-semibold rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-800"
+        >
+          <option value="all">Todos os alunos ({activeStudents.length})</option>
+          {activeStudents.map((st) => (
+            <option key={st.id} value={st.id}>
+              {st.fullName} ({st.cefrLevel})
+            </option>
+          ))}
+        </select>
+
         <select
           value={filterClassId}
           onChange={(e) => setFilterClassId(e.target.value)}
           className="px-3 py-2 text-xs font-semibold rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-800"
         >
-          <option value="all">Todas as turmas</option>
+          <option value="all">Todas as turmas ({activeClasses.length})</option>
           {activeClasses.map((c) => (
             <option key={c.id} value={c.id}>{c.name}</option>
           ))}
@@ -613,7 +1100,145 @@ export const LessonsCalendarModule: React.FC<{
         )}
       </div>
 
-      {/* Interactive Monthly Calendar View */}
+      {/* ==================== PER-STUDENT ORGANIZED VIEW ==================== */}
+      {displayMode === 'by_student' && (
+        <div className="space-y-4">
+          {studentGroups.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-12 text-center space-y-3">
+              <p className="text-sm text-slate-500">Nenhum aluno encontrado para os filtros aplicados.</p>
+            </div>
+          ) : (
+            studentGroups.map(({ student, lessons: stLessons, upcoming, fixedDayIndices, fixedTimes }) => {
+              const isExpanded = expandedStudentIds.includes(student.id);
+              const sortedStLessons = [...stLessons].sort((a, b) => {
+                // Show upcoming first, then past
+                const aUp = a.date >= todayIso ? 0 : 1;
+                const bUp = b.date >= todayIso ? 0 : 1;
+                if (aUp !== bUp) return aUp - bUp;
+                return `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`);
+              });
+              const displayed = isExpanded ? sortedStLessons : sortedStLessons.slice(0, 4);
+
+              return (
+                <div
+                  key={student.id}
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] overflow-hidden"
+                >
+                  {/* Student Group Header */}
+                  <div className="p-4 bg-slate-50/80 dark:bg-[#161D3A] border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <AvatarBadge name={student.fullName} photoUrl={student.photoUrl} size="md" />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="font-display text-base font-bold truncate">{student.fullName}</h2>
+                          <span className="px-2 py-0.5 rounded-md bg-violet-600/15 text-violet-500 text-[11px] font-bold">
+                            {student.cefrLevel}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-500 text-[11px] font-bold tabular-nums">
+                            {upcoming.length} próxima(s) · {stLessons.length} total
+                          </span>
+                          {fixedDayIndices.length > 0 && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-500 text-[11px] font-bold">
+                              <Repeat className="w-3 h-3" /> Fixa: {formatRecurrenceDays(fixedDayIndices)}
+                              {fixedTimes.length > 0 ? ` (${fixedTimes.join(', ')})` : ''}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 truncate mt-0.5">
+                          {student.course} · {student.email}
+                          {student.whatsapp ? ` · WhatsApp: ${student.whatsapp}` : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        onClick={() => openCreate({ presetStudentIds: [student.id], presetScheduleType: 'single' })}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Agendar Aula
+                      </button>
+                      <button
+                        onClick={() => openCreate({ presetStudentIds: [student.id], presetScheduleType: 'weekly_fixed' })}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-violet-600/15 text-violet-500 hover:bg-violet-600/25 text-xs font-semibold"
+                      >
+                        <Repeat className="w-3.5 h-3.5" /> Aula Fixa
+                      </button>
+                      <button
+                        onClick={() => openShareStudentSchedule(student, stLessons)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 text-xs font-semibold"
+                        title="Enviar agenda completa do aluno no WhatsApp"
+                      >
+                        <Share2 className="w-3.5 h-3.5" /> Agenda WhatsApp
+                      </button>
+                      {stLessons.length > 0 && (
+                        <button
+                          onClick={() => {
+                            downloadScheduleCollectionIcs(student.fullName, stLessons);
+                            notify('success', `Agenda (.ics) de ${student.fullName} baixada`);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-sky-500/15 text-sky-500 hover:bg-sky-500/25 text-xs font-semibold"
+                          title="Baixar arquivo .ics com todas as aulas deste aluno"
+                        >
+                          <CalendarPlus className="w-3.5 h-3.5" /> .ics
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Student's Lessons Timeline */}
+                  {stLessons.length === 0 ? (
+                    <div className="p-4 text-xs text-slate-500 flex items-center justify-between">
+                      <span>Nenhuma aula agendada para {student.fullName} ainda.</span>
+                      <button
+                        onClick={() => openCreate({ presetStudentIds: [student.id], presetScheduleType: 'weekly_fixed' })}
+                        className="text-violet-500 font-semibold hover:underline"
+                      >
+                        + Criar horário fixo semanal
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                      {displayed.map((l) => renderLessonRow(l, true))}
+                      {sortedStLessons.length > 4 && (
+                        <div className="px-4 py-2.5 bg-slate-50/50 dark:bg-[#11162B] text-center">
+                          <button
+                            onClick={() =>
+                              setExpandedStudentIds((prev) =>
+                                isExpanded ? prev.filter((id) => id !== student.id) : [...prev, student.id]
+                              )
+                            }
+                            className="text-xs font-semibold text-violet-500 hover:underline"
+                          >
+                            {isExpanded
+                              ? 'Mostrar menos aulas'
+                              : `Ver todas as ${sortedStLessons.length} aulas de ${student.fullName} (+${sortedStLessons.length - 4})`}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+
+          {unlinkedLessons.length > 0 && (
+            <div className="rounded-2xl border border-amber-500/30 bg-white dark:bg-[#131830] overflow-hidden">
+              <div className="p-4 bg-amber-500/10 border-b border-amber-500/20 flex items-center justify-between">
+                <h2 className="font-display text-sm font-bold text-amber-500">
+                  Outras Aulas / Sem aluno específico vinculado ({unlinkedLessons.length})
+                </h2>
+              </div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {unlinkedLessons.map((l) => renderLessonRow(l, false))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== INTERACTIVE MONTHLY CALENDAR VIEW ==================== */}
       {displayMode === 'calendar' && (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 space-y-3">
           <div className="flex items-center justify-between">
@@ -654,7 +1279,7 @@ export const LessonsCalendarModule: React.FC<{
             {calendarDays.map((cell, idx) => {
               if (!cell.iso) return <div key={`empty-${idx}`} className="h-20 rounded-xl bg-slate-50/40 dark:bg-[#0F1429]/40" />;
               const isSelected = selectedDate === cell.iso;
-              const isToday = cell.iso === new Date().toISOString().slice(0, 10);
+              const isToday = cell.iso === todayIso;
               return (
                 <button
                   key={cell.iso}
@@ -678,7 +1303,7 @@ export const LessonsCalendarModule: React.FC<{
                   <div className="space-y-0.5 overflow-hidden">
                     {cell.lessons.slice(0, 2).map((l) => (
                       <p key={l.id} className="text-[10px] truncate text-violet-600 dark:text-violet-300 font-medium">
-                        {l.time} {l.title}
+                        {l.time} {l.studentNames?.[0] || l.className || l.title}
                       </p>
                     ))}
                   </div>
@@ -689,121 +1314,105 @@ export const LessonsCalendarModule: React.FC<{
         </div>
       )}
 
-      {/* Lessons List */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] divide-y divide-slate-100 dark:divide-slate-800">
-        {visibleLessons.length === 0 ? (
-          <div className="p-12 text-center space-y-3">
-            <p className="text-sm text-slate-500">Nenhuma aula encontrada com os filtros atuais.</p>
-            <button
-              onClick={() => openCreate(selectedDate || undefined)}
-              className="px-4 py-2 rounded-xl bg-violet-600 text-white text-xs font-semibold"
-            >
-              + Criar Aula {selectedDate ? `em ${formatDateBR(selectedDate)}` : ''}
-            </button>
-          </div>
-        ) : (
-          visibleLessons.map((l) => {
-            const attachedMats = activeMaterials.filter((m) => (l.materialIds || []).includes(m.id));
-            const attachedLinks = activeLinks.filter((lnk) => (l.linkIds || []).includes(lnk.id));
-            const attachedActs = activeActivities.filter((a) => (l.activityIds || []).includes(a.id));
-            const teacherName = profiles.find((p) => p.uid === l.teacherId)?.displayName;
+      {/* ==================== CHRONOLOGICAL LIST (for List & Calendar modes) ==================== */}
+      {displayMode !== 'by_student' && (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] divide-y divide-slate-100 dark:divide-slate-800">
+          {visibleLessons.length === 0 ? (
+            <div className="p-12 text-center space-y-3">
+              <p className="text-sm text-slate-500">Nenhuma aula encontrada com os filtros atuais.</p>
+              <button
+                onClick={() => openCreate({ presetDate: selectedDate || undefined })}
+                className="px-4 py-2 rounded-xl bg-violet-600 text-white text-xs font-semibold"
+              >
+                + Criar Aula {selectedDate ? `em ${formatDateBR(selectedDate)}` : ''}
+              </button>
+            </div>
+          ) : (
+            visibleLessons.map((l) => renderLessonRow(l, false))
+          )}
+        </div>
+      )}
 
-            return (
-              <div key={l.id} className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                <div className="flex items-start gap-4 min-w-0">
-                  <div className="px-3 py-2 rounded-xl bg-violet-600/15 text-violet-600 dark:text-violet-300 text-center shrink-0">
-                    <div className="text-xs font-bold tabular-nums">{formatDateBR(l.date)}</div>
-                    <div className="text-sm font-extrabold tabular-nums">{l.time}</div>
-                  </div>
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <p className="text-sm font-bold truncate">{l.title}</p>
-                      {getScheduleBadge(l.scheduleType)}
-                      <span
-                        className={`text-[10px] font-bold uppercase ${
-                          l.status === 'completed'
-                            ? 'text-emerald-500'
-                            : l.status === 'cancelled'
-                              ? 'text-rose-500'
-                              : 'text-amber-500'
-                        }`}
-                      >
-                        {l.status === 'completed' ? 'Realizada' : l.status === 'cancelled' ? 'Cancelada' : 'Agendada'}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-500 truncate">
-                      {l.className || 'Individual'} · {l.durationMin} min · {l.topic || 'Sem tópico'}
-                      {adminMode && teacherName ? ` · Prof. ${teacherName}` : ''}
-                    </p>
-                    {(attachedMats.length > 0 || attachedLinks.length > 0 || attachedActs.length > 0) && (
-                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                        {attachedMats.map((m) => (
-                          <span key={m.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/10 text-violet-500 text-[11px] font-medium">
-                            <FolderOpen className="w-3 h-3" /> {m.title}
-                          </span>
-                        ))}
-                        {attachedLinks.map((lnk) => (
-                          <a
-                            key={lnk.id}
-                            href={lnk.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-500 text-[11px] font-medium hover:underline"
-                          >
-                            <Link2 className="w-3 h-3" /> {lnk.title}
-                          </a>
-                        ))}
-                        {attachedActs.map((act) => (
-                          <span key={act.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-500 text-[11px] font-medium">
-                            <FileCheck2 className="w-3 h-3" /> {act.title}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
+      {/* ==================== WHATSAPP & SCHEDULE (.ICS) SHARE MODAL ==================== */}
+      {shareModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <h3 className="font-display text-base font-bold flex items-center gap-2">
+                <Share2 className="w-4 h-4 text-emerald-500" /> {shareModal.title}
+              </h3>
+              <button onClick={() => setShareModal(null)}><X className="w-5 h-5" /></button>
+            </div>
+            <div className="p-5 space-y-4">
+              <div>
+                <label className="text-xs font-semibold block mb-1">
+                  Número do WhatsApp (opcional — se vazio, você escolhe o contato no WhatsApp)
+                </label>
+                <input
+                  type="text"
+                  value={shareModal.phone || ''}
+                  onChange={(e) => setShareModal({ ...shareModal, phone: e.target.value })}
+                  placeholder="Ex: 11999998888"
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                />
+              </div>
 
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  {l.meetingUrl && (
-                    <a
-                      href={l.meetingUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600/15 text-blue-500 text-xs font-semibold"
-                    >
-                      Sala <ExternalLink className="w-3 h-3" />
-                    </a>
-                  )}
+              <div>
+                <label className="text-xs font-semibold block mb-1">Mensagem pronta para WhatsApp (editável)</label>
+                <textarea
+                  rows={8}
+                  value={shareModal.message}
+                  onChange={(e) => setShareModal({ ...shareModal, message: e.target.value })}
+                  className="w-full px-3 py-2 text-xs font-mono rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                <div className="flex flex-wrap gap-2">
                   <button
-                    onClick={() => setAttendanceLesson(l)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600/15 text-emerald-500 text-xs font-semibold"
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(shareModal.message).catch(() => {});
+                      setCopiedShare(true);
+                      notify('success', 'Mensagem copiada para a área de transferência');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
                   >
-                    <UserCheck className="w-3.5 h-3.5" /> Chamada ({l.presentStudentIds?.length || 0})
+                    {copiedShare ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedShare ? 'Copiado' : 'Copiar texto'}
                   </button>
-                  <button onClick={() => handleDuplicateLesson(l)} className="p-1.5 text-slate-400 hover:text-sky-500" title="Duplicar">
-                    <Copy className="w-4 h-4" />
-                  </button>
-                  <button onClick={() => openEdit(l)} className="p-1.5 text-slate-400 hover:text-blue-500" title="Editar">
-                    <Edit3 className="w-4 h-4" />
-                  </button>
-                  <button onClick={() => handleRemoveLesson(l)} className="p-1.5 text-slate-400 hover:text-rose-500" title="Remover aula">
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                  {l.seriesId && (
+
+                  {shareModal.lessonsForIcs.length > 0 && (
                     <button
-                      onClick={() => handleRemoveSeries(l.seriesId!)}
-                      className="px-2 py-1 rounded-lg text-[10px] font-semibold bg-rose-500/10 text-rose-500 hover:bg-rose-500/20"
-                      title="Remover toda a série semanal"
+                      type="button"
+                      onClick={() => {
+                        if (shareModal.lessonsForIcs.length === 1) {
+                          downloadLessonIcs(shareModal.lessonsForIcs[0]);
+                        } else {
+                          downloadScheduleCollectionIcs(shareModal.icsLabel, shareModal.lessonsForIcs);
+                        }
+                        notify('success', 'Arquivo de agenda (.ics) baixado');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-sky-500/15 text-sky-500 text-xs font-semibold"
                     >
-                      Remover série
+                      <CalendarPlus className="w-3.5 h-3.5" /> Baixar Agenda (.ics)
                     </button>
                   )}
                 </div>
+
+                <a
+                  href={buildWhatsAppUrl(shareModal.phone, shareModal.message)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md"
+                >
+                  <Send className="w-3.5 h-3.5" /> Abrir no WhatsApp
+                </a>
               </div>
-            );
-          })
-        )}
-      </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Attendance Modal */}
       {attendanceLesson && (
@@ -814,22 +1423,23 @@ export const LessonsCalendarModule: React.FC<{
               <button onClick={() => setAttendanceLesson(null)}><X className="w-5 h-5" /></button>
             </div>
             <div className="space-y-2 max-h-72 overflow-y-auto">
-              {students
-                .filter((s) => !s.deleted && (!attendanceLesson.classId || (s.classIds || []).includes(attendanceLesson.classId)))
-                .map((st) => {
-                  const present = (attendanceLesson.presentStudentIds || []).includes(st.id);
-                  return (
-                    <label key={st.id} className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-[#19203E] cursor-pointer">
-                      <span className="text-xs font-semibold">{st.fullName}</span>
-                      <input
-                        type="checkbox"
-                        checked={present}
-                        onChange={() => togglePresence(attendanceLesson, st.id)}
-                        className="accent-emerald-500 w-4 h-4"
-                      />
-                    </label>
-                  );
-                })}
+              {(resolveLessonStudents(attendanceLesson).length > 0
+                ? resolveLessonStudents(attendanceLesson)
+                : activeStudents
+              ).map((st) => {
+                const present = (attendanceLesson.presentStudentIds || []).includes(st.id);
+                return (
+                  <label key={st.id} className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-[#19203E] cursor-pointer">
+                    <span className="text-xs font-semibold">{st.fullName}</span>
+                    <input
+                      type="checkbox"
+                      checked={present}
+                      onChange={() => togglePresence(attendanceLesson, st.id)}
+                      className="accent-emerald-500 w-4 h-4"
+                    />
+                  </label>
+                );
+              })}
             </div>
             <button
               onClick={() => {
@@ -844,7 +1454,7 @@ export const LessonsCalendarModule: React.FC<{
         </div>
       )}
 
-      {/* Create / Edit Lesson Modal with Recurrence & Full Platform Resource Connections */}
+      {/* Create / Edit Lesson Modal with ALL Students, ALL Classes, Recurrence & Resource Connections */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
           <div className="w-full max-w-2xl rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] shadow-2xl overflow-hidden">
@@ -883,6 +1493,133 @@ export const LessonsCalendarModule: React.FC<{
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Target Recipient Picker: Individual/Multiple Students, Class, or ALL Students */}
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#19203E] border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-bold flex items-center gap-1.5">
+                    <Users className="w-4 h-4 text-violet-500" /> Destinatários da Aula *
+                  </label>
+                  <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70 dark:bg-[#131830]">
+                    {[
+                      { k: 'students', l: `Aluno(s) (${activeStudents.length})` },
+                      { k: 'class', l: `Turma (${activeClasses.length})` },
+                      { k: 'all_students', l: 'Todos os Alunos' },
+                    ].map((opt) => (
+                      <button
+                        type="button"
+                        key={opt.k}
+                        onClick={() => setForm({ ...form, targetMode: opt.k as typeof form.targetMode })}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold ${
+                          form.targetMode === opt.k ? 'bg-violet-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {opt.l}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {form.targetMode === 'students' && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={studentPickerQuery}
+                        onChange={(e) => setStudentPickerQuery(e.target.value)}
+                        placeholder="Filtrar alunos por nome..."
+                        className="flex-1 min-w-[160px] px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setForm({ ...form, selectedStudentIds: activeStudents.map((s) => s.id) })}
+                        className="px-2.5 py-1.5 rounded-lg bg-violet-600/15 text-violet-500 text-[11px] font-semibold"
+                      >
+                        Selecionar todos
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setForm({ ...form, selectedStudentIds: [] })}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px]"
+                      >
+                        Limpar
+                      </button>
+                    </div>
+
+                    {activeStudents.length === 0 ? (
+                      <p className="text-xs text-slate-500">Nenhum aluno cadastrado ainda.</p>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto pr-1">
+                        {activeStudents
+                          .filter(
+                            (st) =>
+                              !studentPickerQuery.trim() ||
+                              st.fullName.toLowerCase().includes(studentPickerQuery.toLowerCase()) ||
+                              st.email.toLowerCase().includes(studentPickerQuery.toLowerCase())
+                          )
+                          .map((st) => {
+                            const picked = form.selectedStudentIds.includes(st.id);
+                            return (
+                              <button
+                                type="button"
+                                key={st.id}
+                                onClick={() =>
+                                  setForm({
+                                    ...form,
+                                    selectedStudentIds: picked
+                                      ? form.selectedStudentIds.filter((id) => id !== st.id)
+                                      : [...form.selectedStudentIds, st.id],
+                                  })
+                                }
+                                className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs border transition-colors ${
+                                  picked
+                                    ? 'bg-violet-600 text-white border-violet-600'
+                                    : 'bg-white dark:bg-[#131830] border-slate-200 dark:border-slate-700'
+                                }`}
+                              >
+                                <span className="truncate font-semibold">{st.fullName}</span>
+                                <span className={`text-[10px] shrink-0 ${picked ? 'text-violet-100' : 'text-slate-400'}`}>
+                                  {st.cefrLevel}
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </div>
+                    )}
+                    <p className="text-[11px] text-slate-500">
+                      Selecionados: <strong className="text-violet-500">{form.selectedStudentIds.length}</strong> aluno(s)
+                    </p>
+                  </div>
+                )}
+
+                {form.targetMode === 'class' && (
+                  <div className="space-y-2">
+                    <select
+                      value={form.classId}
+                      onChange={(e) => setForm({ ...form, classId: e.target.value })}
+                      className="w-full px-3 py-2 text-sm rounded-xl bg-white dark:bg-[#131830] border border-slate-200 dark:border-slate-700"
+                    >
+                      <option value="">Selecione uma turma...</option>
+                      {activeClasses.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.cefrLevel}) — {(c.studentIds || []).length} aluno(s)
+                        </option>
+                      ))}
+                    </select>
+                    {form.classId && (
+                      <p className="text-[11px] text-slate-500">
+                        Todos os alunos matriculados nesta turma receberão a aula automaticamente no portal e no calendário.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {form.targetMode === 'all_students' && (
+                  <p className="text-xs text-emerald-500 font-semibold">
+                    Esta aula será vinculada automaticamente a todos os {activeStudents.length} aluno(s) ativos da plataforma!
+                  </p>
+                )}
               </div>
 
               {/* Weekly Fixed Recurrence Controls */}
@@ -955,23 +1692,6 @@ export const LessonsCalendarModule: React.FC<{
                 </div>
 
                 <div>
-                  <label className="text-xs font-semibold block mb-1">Turma</label>
-                  <select value={form.classId} onChange={(e) => setForm({ ...form, classId: e.target.value })} className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700">
-                    <option value="">Aula Individual</option>
-                    {activeClasses.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.cefrLevel})</option>)}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="text-xs font-semibold block mb-1">Status</label>
-                  <select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value as LessonRecord['status'] })} className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700">
-                    <option value="scheduled">Agendada</option>
-                    <option value="completed">Realizada</option>
-                    <option value="cancelled">Cancelada</option>
-                  </select>
-                </div>
-
-                <div>
                   <label className="text-xs font-semibold block mb-1">
                     {form.scheduleType === 'weekly_fixed' ? 'Data de início *' : 'Data *'}
                   </label>
@@ -995,6 +1715,15 @@ export const LessonsCalendarModule: React.FC<{
                 </div>
 
                 <div>
+                  <label className="text-xs font-semibold block mb-1">Status</label>
+                  <select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value as LessonRecord['status'] })} className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700">
+                    <option value="scheduled">Agendada</option>
+                    <option value="completed">Realizada</option>
+                    <option value="cancelled">Cancelada</option>
+                  </select>
+                </div>
+
+                <div className="sm:col-span-2">
                   <label className="text-xs font-semibold block mb-1">Link da sala online (Meet / Zoom)</label>
                   <input type="url" value={form.meetingUrl} onChange={(e) => setForm({ ...form, meetingUrl: e.target.value })} placeholder="https://meet.google.com/..." className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700" />
                 </div>
