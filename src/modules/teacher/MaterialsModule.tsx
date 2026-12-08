@@ -183,6 +183,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
   // Multi-links batch builder state
   const [batchFolder, setBatchFolder] = useState('Geral');
   const [batchClassId, setBatchClassId] = useState('');
+  const [batchStudentEmails, setBatchStudentEmails] = useState<string[]>([]);
   const [bulkPasteText, setBulkPasteText] = useState('');
   const [linkRows, setLinkRows] = useState<{ title: string; url: string; category: string; description: string }[]>([
     { title: '', url: '', category: 'Vídeo', description: '' },
@@ -198,6 +199,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
   const [editFolder, setEditFolder] = useState('');
   const [editCategory, setEditCategory] = useState('Apostila');
   const [editClassIds, setEditClassIds] = useState<string[]>([]);
+  const [editStudentEmails, setEditStudentEmails] = useState<string[]>([]);
 
   // Edit Link Modal
   const [editingLink, setEditingLink] = useState<ResourceLink | null>(null);
@@ -208,6 +210,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
     category: 'Geral',
     description: '',
     assignedClassIds: [] as string[],
+    studentEmails: [] as string[],
   });
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -593,8 +596,23 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
     }
 
     const cls = activeClasses.find((c) => c.id === batchClassId);
-    const emails = cls ? cls.studentEmails || [] : activeStudents.map((s) => s.studentEmail);
+    const clsEmails = cls
+      ? Array.from(
+          new Set([
+            ...(cls.studentEmails || []).map(normalizeEmail),
+            ...activeStudents
+              .filter((s) => (cls.studentIds || []).includes(s.id))
+              .map((s) => normalizeEmail(s.studentEmail || s.email)),
+          ].filter(Boolean))
+        )
+      : [];
+    const emails = Array.from(new Set([...clsEmails, ...batchStudentEmails.map(normalizeEmail)].filter(Boolean)));
     const targetFolder = batchFolder.trim() || 'Geral';
+    const targetLabel = cls
+      ? `Turma ${cls.name}`
+      : emails.length > 0
+        ? `${emails.length} aluno(s) autorizado(s)`
+        : 'Privado (Só Professor)';
 
     setSavingLinks(true);
     let count = 0;
@@ -618,7 +636,7 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
             classId: cls?.id || '',
             className: cls?.name || '',
             assignedClassIds: cls ? [cls.id] : [],
-            targetLabel: cls ? `Turma ${cls.name}` : 'Todos os alunos',
+            targetLabel,
             studentEmails: emails,
             orderIndex: activeLinksAll.length + count,
             status: 'active',
@@ -628,8 +646,15 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
         count++;
       }
       if (count > 0) {
-        notify('success', `${count} link(s) inserido(s) com sucesso`, `Salvos na pasta "${targetFolder}".`);
+        notify(
+          'success',
+          `${count} link(s) salvo(s) na pasta "${targetFolder}"`,
+          emails.length === 0
+            ? 'Salvos como Privados (só aparecerão aos alunos quando você autorizar).'
+            : `Autorizados para ${targetLabel}.`
+        );
         setLinkRows([{ title: '', url: '', category: 'Vídeo', description: '' }]);
+        setBatchStudentEmails([]);
         setFilterFolder(targetFolder);
         setMode('library');
       }
@@ -704,8 +729,16 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
     if (!editing) return;
     const classEmails = activeClasses
       .filter((c) => editClassIds.includes(c.id))
-      .flatMap((c) => c.studentEmails || []);
-    const mergedEmails = Array.from(new Set([...(editing.studentEmails || []), ...classEmails]));
+      .flatMap((c) => [
+        ...(c.studentEmails || []).map(normalizeEmail),
+        ...activeStudents
+          .filter((s) => (c.studentIds || []).includes(s.id))
+          .map((s) => normalizeEmail(s.studentEmail || s.email)),
+      ]);
+    const finalEmails = Array.from(new Set([...editStudentEmails.map(normalizeEmail), ...classEmails].filter(Boolean)));
+    const assignedStudentIds = activeStudents
+      .filter((s) => finalEmails.includes(normalizeEmail(s.studentEmail || s.email)))
+      .map((s) => s.id);
     await updateMaterial(
       editing.id,
       {
@@ -714,12 +747,18 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
         folder: editFolder.trim() || 'Geral',
         category: editCategory,
         assignedClassIds: editClassIds,
-        studentEmails: mergedEmails,
+        assignedStudentIds,
+        studentEmails: finalEmails,
+        accessLevel: finalEmails.length === 0 ? 'private' : 'class',
       },
       role
     );
     setEditing(null);
-    notify('success', 'Material atualizado');
+    notify(
+      'success',
+      'Material e permissões atualizados',
+      finalEmails.length === 0 ? 'Agora está Privado (somente professor).' : `Autorizado para ${finalEmails.length} aluno(s).`
+    );
   };
 
   const handleSaveEditLink = async (e: React.FormEvent) => {
@@ -727,12 +766,25 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
     if (!editingLink) return;
     const classEmails = activeClasses
       .filter((c) => editLinkForm.assignedClassIds.includes(c.id))
-      .flatMap((c) => c.studentEmails || []);
-    const mergedEmails =
-      editLinkForm.assignedClassIds.length > 0
-        ? Array.from(new Set(classEmails))
-        : editingLink.studentEmails || [];
+      .flatMap((c) => [
+        ...(c.studentEmails || []).map(normalizeEmail),
+        ...activeStudents
+          .filter((s) => (c.studentIds || []).includes(s.id))
+          .map((s) => normalizeEmail(s.studentEmail || s.email)),
+      ]);
+    const finalEmails = Array.from(
+      new Set([...editLinkForm.studentEmails.map(normalizeEmail), ...classEmails].filter(Boolean))
+    );
     const primaryCls = activeClasses.find((c) => c.id === editLinkForm.assignedClassIds[0]);
+    const targetLabel =
+      editLinkForm.assignedClassIds.length > 0
+        ? editLinkForm.assignedClassIds.length === 1 && primaryCls
+          ? `Turma ${primaryCls.name}`
+          : `${editLinkForm.assignedClassIds.length} turmas`
+        : finalEmails.length > 0
+          ? `${finalEmails.length} aluno(s) autorizado(s)`
+          : 'Privado (Só Professor)';
+
     try {
       await updateResourceLink(
         editingLink.id,
@@ -746,16 +798,17 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
           assignedClassIds: editLinkForm.assignedClassIds,
           classId: primaryCls?.id || '',
           className: primaryCls?.name || '',
-          targetLabel:
-            editLinkForm.assignedClassIds.length > 0
-              ? `${editLinkForm.assignedClassIds.length} turma(s)`
-              : 'Todos os alunos',
-          studentEmails: mergedEmails,
+          targetLabel,
+          studentEmails: finalEmails,
         },
         role
       );
       setEditingLink(null);
-      notify('success', 'Link atualizado');
+      notify(
+        'success',
+        'Link e permissões atualizados',
+        finalEmails.length === 0 ? 'Link privado (somente professor).' : `Autorizado para ${finalEmails.length} aluno(s).`
+      );
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'URL inválida');
     }
@@ -1420,10 +1473,11 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                               setEditFolder(m.folder);
                               setEditCategory(m.category || 'Apostila');
                               setEditClassIds(m.assignedClassIds || []);
+                              setEditStudentEmails((m.studentEmails || []).map(normalizeEmail).filter(Boolean));
                             }
                           }}
                           className="p-1.5 rounded-lg text-slate-400 hover:text-blue-500"
-                          title="Editar"
+                          title="Editar & Permissões"
                         >
                           <Edit3 className="w-4 h-4" />
                         </button>
@@ -1482,9 +1536,15 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                     <p className="text-xs text-slate-600 dark:text-slate-300 mt-2.5 line-clamp-2">
                       {lnk.description || 'Link externo pedagógico.'}
                     </p>
-                    <p className="text-[11px] text-slate-500 mt-2 flex items-center gap-2">
+                    <p className="text-[11px] text-slate-500 mt-2 flex flex-wrap items-center gap-2">
                       <Folder className="w-3.5 h-3.5" /> {lnk.folder || lnk.collectionName || 'Geral'} · {lnk.category} ·{' '}
-                      {lnk.targetLabel || 'Todos'}
+                      {(lnk.studentEmails || []).length === 0 ? (
+                        <span className="font-bold text-slate-400">Privado (Só Professor)</span>
+                      ) : (
+                        <span className="font-bold text-emerald-500">
+                          {lnk.targetLabel || 'Autorizado'} ({(lnk.studentEmails || []).length})
+                        </span>
+                      )}
                     </p>
                   </div>
 
@@ -1526,10 +1586,11 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                             category: lnk.category || 'Geral',
                             description: lnk.description || '',
                             assignedClassIds: lnk.assignedClassIds || (lnk.classId ? [lnk.classId] : []),
+                            studentEmails: (lnk.studentEmails || []).map(normalizeEmail).filter(Boolean),
                           });
                         }}
                         className="p-1.5 rounded-lg text-slate-400 hover:text-blue-500"
-                        title="Editar link"
+                        title="Editar link & Permissões"
                       >
                         <Edit3 className="w-4 h-4" />
                       </button>
@@ -1733,17 +1794,47 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
               </select>
             </div>
             <div>
-              <label className="text-xs font-semibold block mb-1">Atribuir à Turma (opcional)</label>
+              <label className="text-xs font-semibold block mb-1">Autorizar Turma (opcional)</label>
               <select
                 value={batchClassId}
                 onChange={(e) => setBatchClassId(e.target.value)}
                 className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700"
               >
-                <option value="">Todos os alunos</option>
+                <option value="">Somente Professor (Privado — liberar depois)</option>
                 {activeClasses.map((c) => (
                   <option key={c.id} value={c.id}>{c.name} ({c.studentIds?.length || 0} alunos)</option>
                 ))}
               </select>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-semibold block">
+              Ou autorizar aluno(s) específico(s) (opcional — se não marcar ninguém, fica privado só para você)
+            </label>
+            <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2 rounded-xl bg-slate-50 dark:bg-[#19203E] border border-slate-200 dark:border-slate-700">
+              {activeStudents.map((s) => {
+                const em = normalizeEmail(s.studentEmail || s.email);
+                const active = batchStudentEmails.includes(em);
+                return (
+                  <button
+                    type="button"
+                    key={s.id}
+                    onClick={() =>
+                      setBatchStudentEmails(
+                        active ? batchStudentEmails.filter((e) => e !== em) : [...batchStudentEmails, em]
+                      )
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                      active
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-white dark:bg-[#131830] border-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    {s.fullName}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -2519,7 +2610,19 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                 <textarea rows={2} value={editDesc} onChange={(e) => setEditDesc(e.target.value)} className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700" />
               </div>
               <div>
-                <label className="text-xs font-semibold block mb-1.5">Turmas com acesso</label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-semibold">Turmas autorizadas</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditClassIds([]);
+                      setEditStudentEmails([]);
+                    }}
+                    className="text-[11px] font-semibold text-amber-500 hover:underline"
+                  >
+                    Tornar Privado (revogar todos)
+                  </button>
+                </div>
                 <div className="flex flex-wrap gap-1.5">
                   {activeClasses.map((c) => {
                     const active = editClassIds.includes(c.id);
@@ -2540,6 +2643,33 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                   })}
                 </div>
               </div>
+              <div>
+                <label className="text-xs font-semibold block mb-1.5">
+                  Alunos autorizados individualmente ({editStudentEmails.length})
+                </label>
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2 rounded-xl bg-slate-50 dark:bg-[#19203E] border border-slate-200 dark:border-slate-700">
+                  {activeStudents.map((s) => {
+                    const em = normalizeEmail(s.studentEmail || s.email);
+                    const active = editStudentEmails.includes(em);
+                    return (
+                      <button
+                        type="button"
+                        key={s.id}
+                        onClick={() =>
+                          setEditStudentEmails(
+                            active ? editStudentEmails.filter((e) => e !== em) : [...editStudentEmails, em]
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                          active ? 'bg-emerald-600 text-white border-emerald-600' : 'border-slate-300 dark:border-slate-700'
+                        }`}
+                      >
+                        {s.fullName}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setEditing(null)} className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs">Cancelar</button>
                 <button type="submit" className="px-4 py-2 rounded-xl bg-violet-600 text-white text-xs font-semibold">Salvar</button>
@@ -2551,10 +2681,10 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
 
       {/* Edit Link Modal */}
       {editingLink && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 overflow-y-auto">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] p-6 my-8">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="font-display text-base font-bold">Editar Link</h3>
+              <h3 className="font-display text-base font-bold">Editar Link & Permissões</h3>
               <button onClick={() => setEditingLink(null)}><X className="w-5 h-5" /></button>
             </div>
             <form onSubmit={handleSaveEditLink} className="space-y-3">
@@ -2583,7 +2713,16 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                 <textarea rows={2} value={editLinkForm.description} onChange={(e) => setEditLinkForm({ ...editLinkForm, description: e.target.value })} className="w-full px-3 py-2 text-sm rounded-xl bg-slate-100 dark:bg-[#1B2242] border border-slate-200 dark:border-slate-700" />
               </div>
               <div>
-                <label className="text-xs font-semibold block mb-1.5">Atribuir a Turmas</label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-semibold">Turmas autorizadas</label>
+                  <button
+                    type="button"
+                    onClick={() => setEditLinkForm({ ...editLinkForm, assignedClassIds: [], studentEmails: [] })}
+                    className="text-[11px] font-semibold text-amber-500 hover:underline"
+                  >
+                    Tornar Privado (revogar todos)
+                  </button>
+                </div>
                 <div className="flex flex-wrap gap-1.5">
                   {activeClasses.map((c) => {
                     const active = editLinkForm.assignedClassIds.includes(c.id);
@@ -2604,6 +2743,36 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                         }`}
                       >
                         {c.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-semibold block mb-1.5">
+                  Alunos autorizados individualmente ({editLinkForm.studentEmails.length})
+                </label>
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2 rounded-xl bg-slate-50 dark:bg-[#19203E] border border-slate-200 dark:border-slate-700">
+                  {activeStudents.map((s) => {
+                    const em = normalizeEmail(s.studentEmail || s.email);
+                    const active = editLinkForm.studentEmails.includes(em);
+                    return (
+                      <button
+                        type="button"
+                        key={s.id}
+                        onClick={() =>
+                          setEditLinkForm({
+                            ...editLinkForm,
+                            studentEmails: active
+                              ? editLinkForm.studentEmails.filter((e) => e !== em)
+                              : [...editLinkForm.studentEmails, em],
+                          })
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                          active ? 'bg-emerald-600 text-white border-emerald-600' : 'border-slate-300 dark:border-slate-700'
+                        }`}
+                      >
+                        {s.fullName}
                       </button>
                     );
                   })}

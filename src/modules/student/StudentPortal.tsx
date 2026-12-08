@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   Calendar,
   CalendarPlus,
   CheckCircle2,
+  ChevronRight,
   Clock,
   Code2,
   Download,
@@ -153,6 +155,8 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
   );
 
   // Student Folder & Material Tracking states
+  const [openedClassId, setOpenedClassId] = useState<string | null>(null);
+  const [classInnerTab, setClassInnerTab] = useState<'materials' | 'links' | 'lessons' | 'activities'>('materials');
   const [selectedFolderName, setSelectedFolderName] = useState<string>('ALL');
   const [materialSearch, setMaterialSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | MaterialTrackingStatus>('ALL');
@@ -720,23 +724,348 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
         </div>
       )}
 
-      {/* 3. MY CLASSES */}
-      {activeView === 'student_classes' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {myClasses.length === 0 ? (
-            <p className="text-sm text-slate-500">Você ainda não está matriculado em turmas.</p>
-          ) : (
-            myClasses.map((c) => (
-              <div key={c.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 space-y-2.5">
-                <ClassCoverIllustration theme={c.coverTheme} cefrLevel={c.cefrLevel} className="h-28 w-full" />
-                <h3 className="font-display text-base font-bold">{c.name}</h3>
-                <p className="text-xs text-slate-500">{c.schedule} · Professor {c.teacherName}</p>
-                <p className="text-xs text-slate-600 dark:text-slate-300">{c.description}</p>
+      {/* 3. MY CLASSES (CLICKABLE TO ENTER CLASS / FOLDER) */}
+      {activeView === 'student_classes' && (() => {
+        const openedClass = openedClassId ? myClasses.find((c) => c.id === openedClassId) || null : null;
+
+        if (openedClass) {
+          const clsMaterials = myMaterials.filter(
+            (m) => (m.assignedClassIds || []).includes(openedClass.id) || (m.folder || '') === openedClass.name
+          );
+          const clsLinks = myLinks.filter(
+            (l) =>
+              l.classId === openedClass.id ||
+              (l.assignedClassIds || []).includes(openedClass.id) ||
+              (l.folder || l.collectionName || '') === openedClass.name
+          );
+          const clsLessons = myLessons.filter((l) => l.classId === openedClass.id);
+          const clsActivities = myActivities.filter((a) => a.classId === openedClass.id);
+
+          return (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <button
+                  onClick={() => setOpenedClassId(null)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131830] text-xs font-semibold hover:border-violet-500"
+                >
+                  <ArrowLeft className="w-4 h-4" /> Voltar para Minhas Turmas
+                </button>
+                <span className="text-xs font-bold px-3 py-1 rounded-xl bg-violet-500/15 text-violet-500">
+                  CEFR {openedClass.cefrLevel} · {openedClass.schedule}
+                </span>
               </div>
-            ))
-          )}
-        </div>
-      )}
+
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-5 flex flex-col md:flex-row gap-5 items-start">
+                <ClassCoverIllustration
+                  theme={openedClass.coverTheme}
+                  cefrLevel={openedClass.cefrLevel}
+                  className="h-32 w-full md:w-56 shrink-0"
+                />
+                <div className="space-y-2 flex-1">
+                  <h1 className="font-display text-xl font-bold">{openedClass.name}</h1>
+                  <p className="text-xs text-slate-500">
+                    Professor {openedClass.teacherName} · {openedClass.course || 'Idiomas'}
+                  </p>
+                  {openedClass.description && (
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{openedClass.description}</p>
+                  )}
+                  <div className="flex flex-wrap gap-2 pt-2">
+                    <button
+                      onClick={() => setClassInnerTab('materials')}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 ${
+                        classInnerTab === 'materials'
+                          ? 'bg-violet-600 text-white'
+                          : 'bg-slate-100 dark:bg-[#1B2242] text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" /> Materiais ({clsMaterials.length})
+                    </button>
+                    <button
+                      onClick={() => setClassInnerTab('links')}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 ${
+                        classInnerTab === 'links'
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-slate-100 dark:bg-[#1B2242] text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <Link2 className="w-3.5 h-3.5" /> Links ({clsLinks.length})
+                    </button>
+                    <button
+                      onClick={() => setClassInnerTab('lessons')}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 ${
+                        classInnerTab === 'lessons'
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 dark:bg-[#1B2242] text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <Calendar className="w-3.5 h-3.5" /> Aulas ({clsLessons.length})
+                    </button>
+                    <button
+                      onClick={() => setClassInnerTab('activities')}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 ${
+                        classInnerTab === 'activities'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-100 dark:bg-[#1B2242] text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <FileCheck2 className="w-3.5 h-3.5" /> Atividades ({clsActivities.length})
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {classInnerTab === 'materials' && (
+                clsMaterials.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-sm text-slate-500">
+                    Nenhum material liberado nesta turma ainda.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {clsMaterials.map((m) => {
+                      const trk = findTracking('material', m.id);
+                      const st: MaterialTrackingStatus = trk?.status || 'pending';
+                      const meta = TRACKING_STATUS_META[st];
+                      const isHtml = m.fileType === 'HTML' || Boolean(m.htmlContent);
+                      return (
+                        <div key={m.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 flex flex-col justify-between gap-3">
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-violet-500">
+                                {isHtml ? <Code2 className="w-4 h-4 text-fuchsia-500" /> : <FileText className="w-4 h-4" />}
+                                {m.fileType} · v{m.version}
+                              </span>
+                              <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${meta.badgeClass}`}>{meta.label}</span>
+                            </div>
+                            <h4 className="text-sm font-bold">{m.title}</h4>
+                            {m.description && <p className="text-xs text-slate-500 line-clamp-2">{m.description}</p>}
+                            {trk?.teacherNotes && (
+                              <div className="p-2 rounded-xl bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200">
+                                <strong>Professor:</strong> {trk.teacherNotes}
+                              </div>
+                            )}
+                          </div>
+                          <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                            <div className="grid grid-cols-2 gap-2">
+                              <button onClick={() => handleOpenMaterial(m)} className="py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1">
+                                <Eye className="w-3.5 h-3.5" /> {isHtml ? 'Abrir HTML' : 'Visualizar'}
+                              </button>
+                              <button onClick={() => handleDownloadMaterial(m)} className="py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1">
+                                <Download className="w-3.5 h-3.5" /> Baixar
+                              </button>
+                            </div>
+                            <button
+                              disabled={savingTrackingId === m.id}
+                              onClick={() => {
+                                setCompleteModalItem({
+                                  targetKind: 'material',
+                                  targetId: m.id,
+                                  targetTitle: m.title,
+                                  folderName: m.folder || openedClass.name,
+                                  teacherId: m.teacherId,
+                                  existingTracking: trk,
+                                });
+                                setStudentNoteInput(trk?.studentNote || '');
+                              }}
+                              className={`w-full py-1.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1 ${
+                                st === 'completed'
+                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30'
+                                  : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                              }`}
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" /> {st === 'completed' ? 'Realizado ✓' : 'Marcar Realizado'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              )}
+
+              {classInnerTab === 'links' && (
+                clsLinks.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-sm text-slate-500">
+                    Nenhum link liberado nesta turma ainda.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {clsLinks.map((lnk) => {
+                      const trk = findTracking('link', lnk.id);
+                      const st: MaterialTrackingStatus = trk?.status || 'pending';
+                      const meta = TRACKING_STATUS_META[st];
+                      return (
+                        <div key={lnk.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 flex flex-col justify-between gap-3">
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-sky-500">{lnk.category}</span>
+                              <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${meta.badgeClass}`}>{meta.label}</span>
+                            </div>
+                            <p className="text-sm font-bold">{lnk.title}</p>
+                            {lnk.description && <p className="text-xs text-slate-500">{lnk.description}</p>}
+                          </div>
+                          <div className="flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                            <a
+                              href={lnk.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() =>
+                                void recordProgress({
+                                  targetKind: 'link',
+                                  targetId: lnk.id,
+                                  targetTitle: lnk.title,
+                                  folderName: lnk.folder || openedClass.name,
+                                  teacherId: lnk.teacherId,
+                                  status: st === 'completed' ? 'completed' : 'in_progress',
+                                  silent: true,
+                                })
+                              }
+                              className="flex-1 py-1.5 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" /> Abrir Link
+                            </a>
+                            <button
+                              disabled={savingTrackingId === lnk.id}
+                              onClick={() => {
+                                setCompleteModalItem({
+                                  targetKind: 'link',
+                                  targetId: lnk.id,
+                                  targetTitle: lnk.title,
+                                  folderName: lnk.folder || openedClass.name,
+                                  teacherId: lnk.teacherId,
+                                  existingTracking: trk,
+                                });
+                                setStudentNoteInput(trk?.studentNote || '');
+                              }}
+                              className={`flex-1 py-1.5 px-3 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1 ${
+                                st === 'completed'
+                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30'
+                                  : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                              }`}
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" /> {st === 'completed' ? 'Realizado ✓' : 'Marcar Realizado'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              )}
+
+              {classInnerTab === 'lessons' && (
+                clsLessons.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-sm text-slate-500">
+                    Nenhuma aula agendada nesta turma.
+                  </div>
+                ) : (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] divide-y divide-slate-100 dark:divide-slate-800">
+                    {clsLessons.map((l) => (
+                      <div key={l.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <p className="text-sm font-bold">{l.title}</p>
+                          <p className="text-xs text-slate-500">{formatDateBR(l.date)} às {l.time} · {l.topic || 'Aula da turma'}</p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button onClick={() => downloadLessonIcs(l)} className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1">
+                            <CalendarPlus className="w-3.5 h-3.5 text-violet-500" /> .ics
+                          </button>
+                          {l.meetingUrl && (
+                            <a href={l.meetingUrl} target="_blank" rel="noopener noreferrer" className="px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-semibold inline-flex items-center gap-1">
+                              Entrar <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              )}
+
+              {classInnerTab === 'activities' && (
+                clsActivities.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-sm text-slate-500">
+                    Nenhuma atividade publicada nesta turma.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {clsActivities.map((act) => (
+                      <div key={act.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131830] p-4 flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <p className="text-sm font-bold">{act.title}</p>
+                          <p className="text-xs text-slate-500">Prazo: {formatDateBR(act.dueDate)} · Valor: {act.maxScore} pts</p>
+                        </div>
+                        <button
+                          onClick={() => {
+                            setActiveActivity(act);
+                            onNavigate(act.type === 'quiz' || act.type === 'assessment' ? 'student_assessments' : 'student_activities');
+                          }}
+                          className="px-3.5 py-1.5 rounded-xl bg-violet-600 text-white text-xs font-semibold"
+                        >
+                          Abrir atividade
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )
+              )}
+            </div>
+          );
+        }
+
+        return (
+          <div className="space-y-4">
+            <div>
+              <h1 className="font-display text-xl font-bold">Minhas Turmas</h1>
+              <p className="text-xs text-slate-500">
+                Clique em uma turma para entrar na pasta e acessar apenas os materiais, links e aulas autorizados para você.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {myClasses.length === 0 ? (
+                <p className="text-sm text-slate-500">Você ainda não está matriculado em turmas.</p>
+              ) : (
+                myClasses.map((c) => {
+                  const matCount = myMaterials.filter(
+                    (m) => (m.assignedClassIds || []).includes(c.id) || (m.folder || '') === c.name
+                  ).length;
+                  const lnkCount = myLinks.filter(
+                    (l) =>
+                      l.classId === c.id ||
+                      (l.assignedClassIds || []).includes(c.id) ||
+                      (l.folder || l.collectionName || '') === c.name
+                  ).length;
+                  const lesCount = myLessons.filter((l) => l.classId === c.id).length;
+
+                  return (
+                    <button
+                      key={c.id}
+                      onClick={() => {
+                        setOpenedClassId(c.id);
+                        setClassInnerTab(matCount > 0 ? 'materials' : lnkCount > 0 ? 'links' : 'lessons');
+                      }}
+                      className="text-left rounded-2xl border border-slate-200 dark:border-slate-800 hover:border-violet-500 bg-white dark:bg-[#131830] p-4 space-y-2.5 transition-all group"
+                    >
+                      <ClassCoverIllustration theme={c.coverTheme} cefrLevel={c.cefrLevel} className="h-28 w-full" />
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-display text-base font-bold group-hover:text-violet-500 transition-colors">{c.name}</h3>
+                        <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-violet-500 shrink-0" />
+                      </div>
+                      <p className="text-xs text-slate-500">{c.schedule} · Professor {c.teacherName}</p>
+                      {c.description && <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2">{c.description}</p>}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px] font-semibold">
+                        <span className="text-slate-500">
+                          {matCount} arquivo(s) · {lnkCount} link(s) · {lesCount} aula(s)
+                        </span>
+                        <span className="text-violet-500">Entrar →</span>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 4. LESSONS & CALENDAR */}
       {(activeView === 'student_lessons' || activeView === 'student_calendar') && (
