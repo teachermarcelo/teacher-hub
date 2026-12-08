@@ -33,6 +33,7 @@ import {
   createRecurringLessons,
   createResourceLink,
   dispatchMaterialAssignment,
+  removeStudentAccessFromClassResources,
   syncClassResourcesToStudents,
   updateActivity,
   updateClassRoom,
@@ -53,7 +54,7 @@ import {
 } from '../../types/lms';
 import { ClassCoverIllustration } from '../../components/ClassCoverIllustration';
 import { AvatarBadge } from '../../components/AvatarBadge';
-import { formatDateBR, sanitizeUrl } from '../../utils/security';
+import { formatDateBR, normalizeEmail, sanitizeUrl } from '../../utils/security';
 
 interface Props {
   initialClassId?: string | null;
@@ -322,19 +323,35 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
   };
 
   const handleRemoveStudentFromClass = async (cls: ClassRoom, stuId: string, stuEmail: string) => {
+    const normEmail = normalizeEmail(stuEmail);
     await updateClassRoom(
       cls.id,
       {
         studentIds: (cls.studentIds || []).filter((id) => id !== stuId),
-        studentEmails: (cls.studentEmails || []).filter((e) => e !== stuEmail),
+        studentEmails: (cls.studentEmails || []).map(normalizeEmail).filter((e) => e !== normEmail),
       },
       role
     );
     const stu = activeStudents.find((s) => s.id === stuId);
+    const otherClassIds = (stu?.classIds || []).filter((cid) => cid !== cls.id);
     if (stu) {
-      await updateStudent(stu.id, { classIds: (stu.classIds || []).filter((cid) => cid !== cls.id) }, role);
+      await updateStudent(stu.id, { classIds: otherClassIds }, role);
     }
-    notify('info', 'Aluno removido da turma');
+    const revoked = await removeStudentAccessFromClassResources(
+      cls.id,
+      stuId,
+      normEmail,
+      otherClassIds,
+      { materials, links, folders, lessons, activities },
+      role
+    );
+    notify(
+      'info',
+      'Aluno removido da turma',
+      revoked > 0
+        ? `Acesso revogado em ${revoked} recurso(s) exclusivos desta turma.`
+        : 'Matrícula removida com sucesso.'
+    );
   };
 
   // ==================== CLASS HUB RESOURCE HANDLERS ====================
@@ -408,8 +425,30 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
 
   const handleUnlinkMaterial = async (cls: ClassRoom, mat: MaterialRecord) => {
     const nextClassIds = (mat.assignedClassIds || []).filter((id) => id !== cls.id);
-    await updateMaterial(mat.id, { assignedClassIds: nextClassIds }, role);
-    notify('info', 'Material desvinculado desta turma');
+    const removedClassEmails = new Set(resolveClassEmails(cls));
+    const remainingClassEmails = new Set(
+      classes
+        .filter((c) => !c.deleted && nextClassIds.includes(c.id))
+        .flatMap((c) => resolveClassEmails(c))
+    );
+    const nextEmails = (mat.studentEmails || [])
+      .map(normalizeEmail)
+      .filter((e) => e && (!removedClassEmails.has(e) || remainingClassEmails.has(e)));
+    const nextStudentIds = (mat.assignedStudentIds || []).filter((sid) => {
+      if (!(cls.studentIds || []).includes(sid)) return true;
+      return classes.some((c) => !c.deleted && nextClassIds.includes(c.id) && (c.studentIds || []).includes(sid));
+    });
+    await updateMaterial(
+      mat.id,
+      {
+        assignedClassIds: nextClassIds,
+        assignedStudentIds: nextStudentIds,
+        studentEmails: nextEmails,
+        accessLevel: nextEmails.length === 0 ? 'private' : mat.accessLevel || 'class',
+      },
+      role
+    );
+    notify('info', 'Material desvinculado e acesso removido dos alunos desta turma');
   };
 
   const handleAssignExistingLink = async (cls: ClassRoom) => {
@@ -478,16 +517,38 @@ export const ClassesModule: React.FC<Props> = ({ initialClassId, onClearInitial 
   };
 
   const handleUnlinkLink = async (cls: ClassRoom, lnk: ResourceLink) => {
-    const nextClassIds = (lnk.assignedClassIds || []).filter((id) => id !== cls.id);
+    const baseClassIds = lnk.assignedClassIds?.length ? lnk.assignedClassIds : lnk.classId ? [lnk.classId] : [];
+    const nextClassIds = baseClassIds.filter((id) => id !== cls.id);
+    const removedClassEmails = new Set(resolveClassEmails(cls));
+    const remainingClassEmails = new Set(
+      classes
+        .filter((c) => !c.deleted && nextClassIds.includes(c.id))
+        .flatMap((c) => resolveClassEmails(c))
+    );
+    const nextEmails = (lnk.studentEmails || [])
+      .map(normalizeEmail)
+      .filter((e) => e && (!removedClassEmails.has(e) || remainingClassEmails.has(e)));
+    const primaryNextCls = classes.find((c) => !c.deleted && c.id === nextClassIds[0]);
+    const nextLabel =
+      nextEmails.length === 0
+        ? 'Privado (Só Professor)'
+        : primaryNextCls
+          ? nextClassIds.length === 1
+            ? `Turma ${primaryNextCls.name}`
+            : `${nextClassIds.length} turmas`
+          : `${nextEmails.length} aluno(s) autorizado(s)`;
     await updateResourceLink(
       lnk.id,
       {
         assignedClassIds: nextClassIds,
-        classId: lnk.classId === cls.id ? nextClassIds[0] || '' : lnk.classId,
+        classId: primaryNextCls?.id || '',
+        className: primaryNextCls?.name || '',
+        studentEmails: nextEmails,
+        targetLabel: nextLabel,
       },
       role
     );
-    notify('info', 'Link desvinculado desta turma');
+    notify('info', 'Link desvinculado e acesso removido dos alunos desta turma');
   };
 
   const handleSaveClassLesson = async (e: React.FormEvent, cls: ClassRoom) => {

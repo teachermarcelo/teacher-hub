@@ -1,18 +1,25 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
+  ArrowRightLeft,
   CheckCircle2,
   CheckSquare,
   Copy,
   Download,
   Edit3,
+  ExternalLink,
+  Folder,
   KeyRound,
+  Link2,
   Mail,
   Phone,
+  Plus,
   RefreshCw,
   Search,
   Send,
   Trash2,
+  Unlink,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -23,15 +30,22 @@ import { useToast } from '../../contexts/ToastContext';
 import { provisionEmailPasswordAccount, sendAccountPasswordReset } from '../../lib/firebase';
 import {
   createStudent,
+  dispatchMaterialAssignment,
   logAudit,
   propagateStudentEmailAcrossResources,
+  revokeStudentFromFolderCascade,
+  revokeStudentFromLink,
+  revokeStudentFromMaterial,
   sendMessage,
+  transferItemToStudent,
   updateClassRoom,
+  updateResourceLink,
   updateStudent,
 } from '../../services/firestoreService';
 import { CEFRLevel, EnglishSkills, StudentRecord } from '../../types/lms';
 import { AvatarBadge } from '../../components/AvatarBadge';
-import { buildWhatsAppUrl, exportToCsv, formatDateBR } from '../../utils/security';
+import { buildWhatsAppUrl, exportToCsv, formatDateBR, normalizeEmail } from '../../utils/security';
+import { detectNamedStudentInLabel } from '../../utils/accessAudit';
 
 interface Props {
   initialStudentId?: string | null;
@@ -79,6 +93,8 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
   const [page, setPage] = useState(1);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [chatInput, setChatInput] = useState('');
+  const [quickLinkMaterialId, setQuickLinkMaterialId] = useState('');
+  const [quickLinkUrlId, setQuickLinkUrlId] = useState('');
 
   // Form Modal State
   const [modalOpen, setModalOpen] = useState(false);
@@ -438,23 +454,38 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
 
   // ==================== INDIVIDUAL STUDENT 12-TAB PAGE ====================
   if (selectedStudent) {
+    const stuNormEmail = normalizeEmail(selectedStudent.studentEmail || selectedStudent.email);
+    const activeStudentsAll = students.filter((s) => !s.deleted);
+    const role = isSuperAdmin ? 'admin' : 'teacher';
     const studentClasses = activeClasses.filter(
       (c) => (selectedStudent.classIds || []).includes(c.id) || (c.studentIds || []).includes(selectedStudent.id)
     );
     const studentLessons = lessons.filter(
-      (l) => !l.deleted && (l.studentEmails || []).includes(selectedStudent.studentEmail)
+      (l) => !l.deleted && (l.studentEmails || []).map(normalizeEmail).includes(stuNormEmail)
     );
     const studentMaterials = materials.filter(
-      (m) => !m.deleted && (m.studentEmails || []).includes(selectedStudent.studentEmail)
+      (m) => !m.deleted && m.status === 'active' && (m.studentEmails || []).map(normalizeEmail).includes(stuNormEmail)
     );
+    const studentLinks = links.filter(
+      (l) => !l.deleted && l.status === 'active' && (l.studentEmails || []).map(normalizeEmail).includes(stuNormEmail)
+    );
+    const studentFolderNames = Array.from(
+      new Set([
+        ...folders
+          .filter((f) => !f.deleted && (f.sharedStudentEmails || []).map(normalizeEmail).includes(stuNormEmail))
+          .map((f) => f.name),
+        ...studentMaterials.map((m) => m.folder || 'Geral'),
+        ...studentLinks.map((l) => l.folder || l.collectionName || 'Geral'),
+      ])
+    ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
     const studentActivities = activities.filter(
-      (a) => !a.deleted && (a.studentEmails || []).includes(selectedStudent.studentEmail)
+      (a) => !a.deleted && (a.studentEmails || []).map(normalizeEmail).includes(stuNormEmail)
     );
     const studentSubmissions = submissions.filter(
-      (s) => !s.deleted && s.studentEmail === selectedStudent.studentEmail
+      (s) => !s.deleted && normalizeEmail(s.studentEmail) === stuNormEmail
     );
     const studentMessages = messages
-      .filter((m) => m.studentEmail === selectedStudent.studentEmail)
+      .filter((m) => normalizeEmail(m.studentEmail) === stuNormEmail)
       .sort((a, b) => String(a.id).localeCompare(String(b.id)));
 
     const radarData = [
@@ -472,7 +503,7 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
       { key: 'profile', label: 'Perfil' },
       { key: 'classes', label: `Turmas (${studentClasses.length})` },
       { key: 'lessons', label: `Aulas (${studentLessons.length})` },
-      { key: 'materials', label: `Materiais (${studentMaterials.length})` },
+      { key: 'materials', label: `Pastas & Materiais (${studentMaterials.length + studentLinks.length})` },
       { key: 'activities', label: `Atividades (${studentActivities.length})` },
       { key: 'corrections', label: `Correções (${studentSubmissions.length})` },
       { key: 'grades', label: 'Notas' },
@@ -667,20 +698,258 @@ export const StudentsModule: React.FC<Props> = ({ initialStudentId, onClearIniti
           )}
 
           {activeTab === 'materials' && (
-            <div className="space-y-2.5">
-              {studentMaterials.length === 0 ? (
-                <p className="text-sm text-slate-500">Nenhum material enviado para este aluno.</p>
-              ) : (
-                studentMaterials.map((m) => (
-                  <div key={m.id} className="p-3 rounded-xl bg-slate-50 dark:bg-[#19203E] flex items-center justify-between">
-                    <div>
-                      <p className="text-sm font-semibold">{m.title}</p>
-                      <p className="text-xs text-slate-500">{m.fileName} · v{m.version} · {m.folder}</p>
-                    </div>
-                    <span className="text-xs font-bold text-violet-500">{m.fileType}</span>
+            <div className="space-y-5">
+              {/* Quick Link Material or Study Link directly to this student */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-3.5 rounded-xl bg-violet-500/5 border border-violet-500/20">
+                <div className="flex items-center gap-2">
+                  <select
+                    value={quickLinkMaterialId}
+                    onChange={(e) => setQuickLinkMaterialId(e.target.value)}
+                    className="flex-1 px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#19203E] border border-slate-200 dark:border-slate-700"
+                  >
+                    <option value="">Vincular material/HTML a {selectedStudent.fullName.split(' ')[0]}...</option>
+                    {materials
+                      .filter(
+                        (m) =>
+                          !m.deleted &&
+                          m.status === 'active' &&
+                          !(m.studentEmails || []).map(normalizeEmail).includes(stuNormEmail)
+                      )
+                      .map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.title} ({m.folder || 'Geral'})
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    disabled={!quickLinkMaterialId || !firebaseUser}
+                    onClick={async () => {
+                      const mat = materials.find((m) => m.id === quickLinkMaterialId);
+                      if (!mat || !firebaseUser) return;
+                      await dispatchMaterialAssignment(
+                        firebaseUser.uid,
+                        {
+                          senderName: profile?.displayName || 'Teacher',
+                          material: mat,
+                          targetType: 'student',
+                          targetName: selectedStudent.fullName,
+                          studentEmails: [stuNormEmail],
+                          recipients: [{ id: selectedStudent.id, fullName: selectedStudent.fullName, email: stuNormEmail }],
+                          studentIdsToAppend: [selectedStudent.id],
+                        },
+                        role
+                      );
+                      setQuickLinkMaterialId('');
+                      notify('success', `Material "${mat.title}" liberado para ${selectedStudent.fullName}`);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-violet-600 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1 shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Vincular
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <select
+                    value={quickLinkUrlId}
+                    onChange={(e) => setQuickLinkUrlId(e.target.value)}
+                    className="flex-1 px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#19203E] border border-slate-200 dark:border-slate-700"
+                  >
+                    <option value="">Vincular link a {selectedStudent.fullName.split(' ')[0]}...</option>
+                    {links
+                      .filter(
+                        (l) =>
+                          !l.deleted &&
+                          l.status === 'active' &&
+                          !(l.studentEmails || []).map(normalizeEmail).includes(stuNormEmail)
+                      )
+                      .map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.title} ({l.folder || l.collectionName || 'Geral'})
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    disabled={!quickLinkUrlId}
+                    onClick={async () => {
+                      const lnk = links.find((l) => l.id === quickLinkUrlId);
+                      if (!lnk) return;
+                      const nextEmails = Array.from(new Set([...(lnk.studentEmails || []).map(normalizeEmail), stuNormEmail]));
+                      await updateResourceLink(
+                        lnk.id,
+                        {
+                          studentEmails: nextEmails,
+                          targetLabel:
+                            nextEmails.length === 1
+                              ? `Aluno: ${selectedStudent.fullName}`
+                              : `${nextEmails.length} aluno(s) autorizado(s)`,
+                        },
+                        role
+                      );
+                      setQuickLinkUrlId('');
+                      notify('success', `Link "${lnk.title}" liberado para ${selectedStudent.fullName}`);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-sky-600 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1 shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Vincular
+                  </button>
+                </div>
+              </div>
+
+              {/* Folders visible to this student with automatic mismatch warning */}
+              {studentFolderNames.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Pastas visíveis no portal ({studentFolderNames.length})
+                  </h4>
+                  <div className="space-y-2">
+                    {studentFolderNames.map((fname) => {
+                      const namedOwner = detectNamedStudentInLabel(fname, activeStudentsAll);
+                      const isMismatch =
+                        namedOwner &&
+                        normalizeEmail(namedOwner.studentEmail || namedOwner.email) !== stuNormEmail;
+                      const fDoc = folders.find((f) => !f.deleted && f.name.toLowerCase() === fname.toLowerCase()) || null;
+                      const fMats = studentMaterials.filter((m) => (m.folder || 'Geral') === fname);
+                      const fLnks = studentLinks.filter((l) => (l.folder || l.collectionName || 'Geral') === fname);
+                      return (
+                        <div
+                          key={fname}
+                          className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                            isMismatch
+                              ? 'border-rose-500/40 bg-rose-500/5'
+                              : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#19203E]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold flex items-center gap-1.5">
+                              <Folder className={`w-4 h-4 ${isMismatch ? 'text-rose-500' : 'text-violet-500'}`} />
+                              {fname}
+                              {isMismatch && namedOwner && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-500 text-[10px] font-bold">
+                                  <AlertTriangle className="w-3 h-3" /> Pasta de {namedOwner.fullName}
+                                </span>
+                              )}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {fMats.length} arquivo(s) · {fLnks.length} link(s)
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {isMismatch && namedOwner && (
+                              <button
+                                onClick={async () => {
+                                  await transferItemToStudent(
+                                    {
+                                      kind: 'folder',
+                                      folderDoc: fDoc,
+                                      folderMaterials: fMats,
+                                      folderLinks: fLnks,
+                                      fromEmail: stuNormEmail,
+                                      toStudent: namedOwner,
+                                    },
+                                    role
+                                  );
+                                  notify('success', `Pasta "${fname}" transferida para ${namedOwner.fullName}!`);
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                              >
+                                <ArrowRightLeft className="w-3 h-3" /> Transferir p/ {namedOwner.fullName.split(' ')[0]}
+                              </button>
+                            )}
+                            <button
+                              onClick={async () => {
+                                await revokeStudentFromFolderCascade(
+                                  {
+                                    folderDoc: fDoc,
+                                    folderMaterials: fMats,
+                                    folderLinks: fLnks,
+                                    emailToRemove: stuNormEmail,
+                                    studentIdToRemove: selectedStudent.id,
+                                  },
+                                  role
+                                );
+                                notify('info', `Pasta "${fname}" deslinkada de ${selectedStudent.fullName}`);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1"
+                            >
+                              <Unlink className="w-3 h-3" /> Deslinkar Pasta
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                ))
+                </div>
               )}
+
+              {/* Files & HTML */}
+              <div className="space-y-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Arquivos & HTML ({studentMaterials.length})
+                </h4>
+                {studentMaterials.length === 0 ? (
+                  <p className="text-xs text-slate-500">Nenhum arquivo ou HTML enviado para este aluno.</p>
+                ) : (
+                  studentMaterials.map((m) => (
+                    <div key={m.id} className="p-3 rounded-xl bg-slate-50 dark:bg-[#19203E] flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold truncate">{m.title}</p>
+                        <p className="text-xs text-slate-500 truncate">{m.fileName} · v{m.version} · Pasta: {m.folder || 'Geral'}</p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-xs font-bold text-violet-500">{m.fileType}</span>
+                        <button
+                          onClick={async () => {
+                            await revokeStudentFromMaterial(m, stuNormEmail, selectedStudent.id, role);
+                            notify('info', `Material "${m.title}" deslinkado de ${selectedStudent.fullName}`);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1"
+                        >
+                          <Unlink className="w-3 h-3" /> Deslinkar
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Study Links */}
+              <div className="space-y-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Links de Estudo ({studentLinks.length})
+                </h4>
+                {studentLinks.length === 0 ? (
+                  <p className="text-xs text-slate-500">Nenhum link liberado para este aluno.</p>
+                ) : (
+                  studentLinks.map((lnk) => (
+                    <div key={lnk.id} className="p-3 rounded-xl bg-slate-50 dark:bg-[#19203E] flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <a
+                          href={lnk.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-sm font-semibold text-sky-600 dark:text-sky-400 hover:underline inline-flex items-center gap-1 max-w-full"
+                        >
+                          <Link2 className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{lnk.title}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+                        <p className="text-xs text-slate-500 truncate">
+                          Pasta: {lnk.folder || lnk.collectionName || 'Geral'} · {lnk.category}
+                        </p>
+                      </div>
+                      <button
+                        onClick={async () => {
+                          await revokeStudentFromLink(lnk, stuNormEmail, role);
+                          notify('info', `Link "${lnk.title}" deslinkado de ${selectedStudent.fullName}`);
+                        }}
+                        className="px-2 py-1 rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0"
+                      >
+                        <Unlink className="w-3 h-3" /> Deslinkar
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           )}
 

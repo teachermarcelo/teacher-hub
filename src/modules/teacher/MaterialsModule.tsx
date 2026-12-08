@@ -21,6 +21,7 @@ import {
   FolderUp,
   History,
   Link2,
+  Lock,
   PlayCircle,
   Plus,
   RefreshCw,
@@ -28,6 +29,8 @@ import {
   Search,
   Send,
   Share2,
+  ShieldAlert,
+  ShieldCheck,
   StickyNote,
   Trash2,
   Upload,
@@ -41,6 +44,7 @@ import {
   createMaterialFolder,
   createResourceLink,
   dispatchMaterialAssignment,
+  reassignFolderAccess,
   resendMaterialTracking,
   shareFolderWithRecipients,
   updateMaterial,
@@ -64,6 +68,8 @@ import {
   sanitizeHtmlForSandbox,
   sanitizeUrl,
 } from '../../utils/security';
+import { runAccessAudit } from '../../utils/accessAudit';
+import { AccessLogisticsPanel } from './AccessLogisticsPanel';
 
 interface Props {
   initialMode?: 'library' | 'send';
@@ -147,7 +153,12 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
   const role = isSuperAdmin ? 'admin' : 'teacher';
   const todayIso = new Date().toISOString().slice(0, 10);
 
-  const [mode, setMode] = useState<'library' | 'html_creator' | 'multi_links' | 'send' | 'tracking'>(initialMode);
+  const [mode, setMode] = useState<'library' | 'html_creator' | 'multi_links' | 'send' | 'tracking' | 'audit'>(initialMode);
+  // Folder Permissions Manager Modal state
+  const [permFolderName, setPermFolderName] = useState<string | null>(null);
+  const [permClassIds, setPermClassIds] = useState<string[]>([]);
+  const [permStudentEmails, setPermStudentEmails] = useState<string[]>([]);
+  const [savingFolderPerm, setSavingFolderPerm] = useState(false);
   const [search, setSearch] = useState('');
   const [filterFolder, setFilterFolder] = useState('all');
   const [filterKind, setFilterKind] = useState<'all' | 'files' | 'html' | 'links'>('all');
@@ -260,25 +271,129 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
   const folderCards = useMemo(() => {
     return allFolderNames.map((name) => {
       const dbRec = activeDbFolders.find((f) => f.name.toLowerCase() === name.toLowerCase()) || null;
-      const fileCount = activeMaterialsAll.filter((m) => m.status === 'active' && m.folder === name).length;
-      const linkCount = activeLinksAll.filter(
+      const fMats = activeMaterialsAll.filter((m) => m.status === 'active' && m.folder === name);
+      const fLinks = activeLinksAll.filter(
         (l) => l.status === 'active' && (l.folder || l.collectionName || 'Geral') === name
-      ).length;
-      const sharedCount = dbRec?.sharedStudentEmails?.length || 0;
+      );
+      const effectiveEmails = new Set<string>([
+        ...(dbRec?.sharedStudentEmails || []).map(normalizeEmail),
+        ...fMats.flatMap((m) => (m.studentEmails || []).map(normalizeEmail)),
+        ...fLinks.flatMap((l) => (l.studentEmails || []).map(normalizeEmail)),
+      ].filter(Boolean));
       return {
         name,
         dbRec,
         color: dbRec?.color || '#7c3aed',
         description: dbRec?.description || '',
-        total: fileCount + linkCount,
-        fileCount,
-        linkCount,
-        sharedCount,
+        total: fMats.length + fLinks.length,
+        fileCount: fMats.length,
+        linkCount: fLinks.length,
+        sharedCount: effectiveEmails.size,
         sentDate: dbRec?.sentDate || '',
         dueDate: dbRec?.dueDate || '',
       };
     });
   }, [allFolderNames, activeDbFolders, activeMaterialsAll, activeLinksAll]);
+
+  const auditIssues = useMemo(
+    () =>
+      runAccessAudit({
+        students: activeStudents,
+        classes,
+        folders: activeDbFolders,
+        materials: activeMaterialsAll,
+        links: activeLinksAll,
+      }),
+    [activeStudents, classes, activeDbFolders, activeMaterialsAll, activeLinksAll]
+  );
+
+  const openFolderPermissionsModal = (folderName: string) => {
+    const dbRec = activeDbFolders.find((f) => f.name.toLowerCase() === folderName.toLowerCase()) || null;
+    const fMats = activeMaterialsAll.filter((m) => m.status === 'active' && (m.folder || 'Geral') === folderName);
+    const fLinks = activeLinksAll.filter(
+      (l) => l.status === 'active' && (l.folder || l.collectionName || 'Geral') === folderName
+    );
+    const currentEmails = Array.from(
+      new Set(
+        [
+          ...(dbRec?.sharedStudentEmails || []).map(normalizeEmail),
+          ...fMats.flatMap((m) => (m.studentEmails || []).map(normalizeEmail)),
+          ...fLinks.flatMap((l) => (l.studentEmails || []).map(normalizeEmail)),
+        ].filter(Boolean)
+      )
+    );
+    const currentClassIds = Array.from(
+      new Set([
+        ...(dbRec?.sharedClassIds || []),
+        ...fMats.flatMap((m) => m.assignedClassIds || []),
+        ...fLinks.flatMap((l) => l.assignedClassIds || (l.classId ? [l.classId] : [])),
+      ])
+    );
+    setPermFolderName(folderName);
+    setPermClassIds(currentClassIds);
+    setPermStudentEmails(currentEmails);
+  };
+
+  const handleSaveFolderPermissions = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!firebaseUser || !permFolderName) return;
+    setSavingFolderPerm(true);
+    try {
+      const dbRec = activeDbFolders.find((f) => f.name.toLowerCase() === permFolderName.toLowerCase()) || null;
+      const fMats = activeMaterialsAll.filter((m) => m.status === 'active' && (m.folder || 'Geral') === permFolderName);
+      const fLinks = activeLinksAll.filter(
+        (l) => l.status === 'active' && (l.folder || l.collectionName || 'Geral') === permFolderName
+      );
+      const classEmails = activeClasses
+        .filter((c) => permClassIds.includes(c.id))
+        .flatMap((c) => [
+          ...(c.studentEmails || []).map(normalizeEmail),
+          ...activeStudents
+            .filter((s) => (c.studentIds || []).includes(s.id))
+            .map((s) => normalizeEmail(s.studentEmail || s.email)),
+        ]);
+      const finalEmails = Array.from(new Set([...permStudentEmails.map(normalizeEmail), ...classEmails].filter(Boolean)));
+      const finalStudentIds = activeStudents
+        .filter((s) => finalEmails.includes(normalizeEmail(s.studentEmail || s.email)))
+        .map((s) => s.id);
+      const primaryCls = activeClasses.find((c) => c.id === permClassIds[0]);
+      const targetLabel =
+        permClassIds.length > 0
+          ? permClassIds.length === 1 && primaryCls
+            ? `Turma ${primaryCls.name}`
+            : `${permClassIds.length} turmas`
+          : finalEmails.length > 0
+            ? `${finalEmails.length} aluno(s) autorizado(s)`
+            : 'Privado (Só Professor)';
+
+      await reassignFolderAccess(
+        firebaseUser.uid,
+        {
+          folderName: permFolderName,
+          folderDoc: dbRec,
+          folderMaterials: fMats,
+          folderLinks: fLinks,
+          classIds: permClassIds,
+          studentIds: finalStudentIds,
+          studentEmails: finalEmails,
+          targetLabel,
+        },
+        role
+      );
+      notify(
+        'success',
+        `Permissões da pasta "${permFolderName}" salvas`,
+        finalEmails.length === 0
+          ? 'Pasta e todos os seus itens agora são Privados (Só Professor).'
+          : `Sincronizado para ${finalEmails.length} aluno(s) autorizado(s).`
+      );
+      setPermFolderName(null);
+    } catch {
+      notify('error', 'Erro ao atualizar permissões da pasta');
+    } finally {
+      setSavingFolderPerm(false);
+    }
+  };
 
   const filteredMaterials = useMemo(() => {
     if (filterKind === 'links') return [];
@@ -706,17 +821,17 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
         description: lnk.description,
         category: lnk.category,
         icon: lnk.icon,
-        classId: lnk.classId,
-        className: lnk.className,
-        assignedClassIds: lnk.assignedClassIds || [],
-        targetLabel: lnk.targetLabel,
-        studentEmails: lnk.studentEmails || [],
+        classId: '',
+        className: '',
+        assignedClassIds: [],
+        targetLabel: 'Privado (Só Professor)',
+        studentEmails: [],
         orderIndex: activeLinksAll.length + 1,
         status: 'active',
       },
       role
     );
-    notify('success', 'Link duplicado');
+    notify('success', 'Link duplicado como Privado');
   };
 
   const handleNewVersion = async (m: MaterialRecord) => {
@@ -1081,10 +1196,12 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                   ? 'Compartilhar Pasta ou Enviar Material'
                   : mode === 'tracking'
                     ? 'Acompanhamento de Pastas & Materiais'
-                    : 'Central de Materiais, HTML & Pastas'}
+                    : mode === 'audit'
+                      ? 'Auditoria & Logística de Acessos'
+                      : 'Central de Materiais, HTML & Pastas'}
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Crie páginas HTML, adicione múltiplos links, compartilhe pastas inteiras com data de envio e acompanhe quem abriu ou finalizou.
+            Crie páginas HTML, adicione múltiplos links, compartilhe pastas inteiras com data de envio e audite quem vê cada conteúdo.
           </p>
         </div>
 
@@ -1132,8 +1249,49 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
           >
             <CheckCircle2 className="w-3.5 h-3.5" /> Acompanhamento ({trackingStats.total})
           </button>
+          <button
+            onClick={() => setMode('audit')}
+            className={`px-3 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 ${
+              mode === 'audit'
+                ? 'bg-rose-600 text-white'
+                : auditIssues.length > 0
+                  ? 'bg-rose-500/15 text-rose-500'
+                  : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {auditIssues.length > 0 ? <ShieldAlert className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+            Auditoria & Logística
+            {auditIssues.length > 0 && (
+              <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-extrabold ${mode === 'audit' ? 'bg-white/25 text-white' : 'bg-rose-600 text-white'}`}>
+                {auditIssues.length}
+              </span>
+            )}
+          </button>
         </div>
       </div>
+
+      {/* Automatic Access Error Alert Banner visible in Library/Send/Tracking */}
+      {mode !== 'audit' && auditIssues.length > 0 && (
+        <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-rose-800 dark:text-rose-200">
+            <ShieldAlert className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">
+                Detectamos {auditIssues.length} alerta(s) de acesso (ex: pasta com nome de outro aluno ou link público antigo).
+              </p>
+              <p className="opacity-90 mt-0.5">
+                Abra a aba <strong>Auditoria & Logística</strong> para ver exatamente quem está recebendo o quê e deslinkar, transferir ou corrigir em 1 clique.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => setMode('audit')}
+            className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shrink-0"
+          >
+            Revisar e Corrigir Agora
+          </button>
+        </div>
+      )}
 
       {/* ==================== LIBRARY MODE ==================== */}
       {mode === 'library' && (
@@ -1208,6 +1366,13 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
                     </button>
 
                     <div className="flex items-center gap-0.5 ml-1 pl-1 border-l border-current/20">
+                      <button
+                        onClick={() => openFolderPermissionsModal(fc.name)}
+                        className="p-1 rounded hover:bg-black/15"
+                        title="Gerenciar / revogar alunos com acesso a esta pasta"
+                      >
+                        <ShieldCheck className="w-3 h-3" />
+                      </button>
                       <button
                         onClick={() => {
                           setSendScope('folder');
@@ -2424,7 +2589,132 @@ export const MaterialsModule: React.FC<Props> = ({ initialMode = 'library' }) =>
         </div>
       )}
 
+      {/* ==================== ACCESS AUDIT & LOGISTICS MODE ==================== */}
+      {mode === 'audit' && (
+        <AccessLogisticsPanel
+          onEditMaterial={(m) => {
+            setEditing(m);
+            setEditTitle(m.title);
+            setEditDesc(m.description || '');
+            setEditFolder(m.folder || 'Geral');
+            setEditCategory(m.category || 'Apostila');
+            setEditClassIds(m.assignedClassIds || []);
+            setEditStudentEmails((m.studentEmails || []).map(normalizeEmail).filter(Boolean));
+          }}
+          onEditLink={(lnk) => {
+            setEditingLink(lnk);
+            setEditLinkForm({
+              title: lnk.title,
+              url: lnk.url,
+              folder: lnk.folder || lnk.collectionName || 'Geral',
+              category: lnk.category || 'Geral',
+              description: lnk.description || '',
+              assignedClassIds: lnk.assignedClassIds || (lnk.classId ? [lnk.classId] : []),
+              studentEmails: (lnk.studentEmails || []).map(normalizeEmail).filter(Boolean),
+            });
+          }}
+          onManageFolderPermissions={(folderName) => openFolderPermissionsModal(folderName)}
+        />
+      )}
+
       {/* ==================== MODALS ==================== */}
+      {/* Folder Permissions Manager Modal */}
+      {permFolderName && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 overflow-y-auto">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141933] p-6 my-8">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-display text-base font-bold flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-violet-500" /> Acessos da Pasta: {permFolderName}
+              </h3>
+              <button onClick={() => setPermFolderName(null)}><X className="w-5 h-5" /></button>
+            </div>
+            <p className="text-xs text-slate-500 mb-4">
+              Defina exatamente quais turmas ou alunos podem ver esta pasta <strong>e todos os arquivos e links dentro dela</strong>. Quem for desmarcado perde o acesso na hora.
+            </p>
+            <form onSubmit={handleSaveFolderPermissions} className="space-y-4">
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-semibold">Turmas autorizadas</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPermClassIds([]);
+                      setPermStudentEmails([]);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-500 hover:underline"
+                  >
+                    <Lock className="w-3 h-3" /> Revogar Todos (Pasta Privada)
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {activeClasses.map((c) => {
+                    const checked = permClassIds.includes(c.id);
+                    return (
+                      <button
+                        type="button"
+                        key={c.id}
+                        onClick={() =>
+                          setPermClassIds(checked ? permClassIds.filter((id) => id !== c.id) : [...permClassIds, c.id])
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                          checked ? 'bg-violet-600 text-white border-violet-600' : 'border-slate-300 dark:border-slate-700'
+                        }`}
+                      >
+                        {c.name} ({c.studentIds?.length || 0})
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold block mb-1.5">
+                  Alunos autorizados individualmente ({permStudentEmails.length})
+                </label>
+                <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto p-2.5 rounded-xl bg-slate-50 dark:bg-[#19203E] border border-slate-200 dark:border-slate-700">
+                  {activeStudents.map((s) => {
+                    const em = normalizeEmail(s.studentEmail || s.email);
+                    const checked = permStudentEmails.includes(em);
+                    return (
+                      <button
+                        type="button"
+                        key={s.id}
+                        onClick={() =>
+                          setPermStudentEmails(
+                            checked ? permStudentEmails.filter((e) => e !== em) : [...permStudentEmails, em]
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                          checked ? 'bg-emerald-600 text-white border-emerald-600' : 'border-slate-300 dark:border-slate-700'
+                        }`}
+                      >
+                        {s.fullName}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setPermFolderName(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingFolderPerm}
+                  className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-60 text-white text-xs font-semibold"
+                >
+                  {savingFolderPerm ? 'Sincronizando...' : 'Aplicar Permissões na Pasta'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
       {/* Teacher Notes & Status Modal */}
       {noteModalTracking && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">

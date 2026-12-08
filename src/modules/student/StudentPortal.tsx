@@ -109,18 +109,18 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
   );
 
   const myClasses = useMemo(
-    () => classes.filter((c) => !c.deleted && (c.studentEmails || []).includes(effectiveEmail)),
+    () => classes.filter((c) => !c.deleted && (c.studentEmails || []).map(normalizeEmail).includes(effectiveEmail)),
     [classes, effectiveEmail]
   );
   const myLessons = useMemo(
     () =>
       lessons
-        .filter((l) => !l.deleted && (l.studentEmails || []).includes(effectiveEmail))
+        .filter((l) => !l.deleted && (l.studentEmails || []).map(normalizeEmail).includes(effectiveEmail))
         .sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`)),
     [lessons, effectiveEmail]
   );
   const myMaterials = useMemo(
-    () => materials.filter((m) => !m.deleted && (m.studentEmails || []).includes(effectiveEmail)),
+    () => materials.filter((m) => !m.deleted && m.status === 'active' && (m.studentEmails || []).map(normalizeEmail).includes(effectiveEmail)),
     [materials, effectiveEmail]
   );
   const myFolders = useMemo(
@@ -135,7 +135,7 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
     [materialTrackings, effectiveEmail]
   );
   const myActivities = useMemo(
-    () => activities.filter((a) => !a.deleted && a.status === 'published' && (a.studentEmails || []).includes(effectiveEmail)),
+    () => activities.filter((a) => !a.deleted && a.status === 'published' && (a.studentEmails || []).map(normalizeEmail).includes(effectiveEmail)),
     [activities, effectiveEmail]
   );
   const mySubmissions = useMemo(
@@ -143,7 +143,7 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
     [submissions, effectiveEmail]
   );
   const myLinks = useMemo(
-    () => links.filter((l) => !l.deleted && l.status === 'active' && (l.studentEmails || []).includes(effectiveEmail)),
+    () => links.filter((l) => !l.deleted && l.status === 'active' && (l.studentEmails || []).map(normalizeEmail).includes(effectiveEmail)),
     [links, effectiveEmail]
   );
   const myMessages = useMemo(
@@ -171,6 +171,12 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
   } | null>(null);
   const [studentNoteInput, setStudentNoteInput] = useState('');
   const [savingTrackingId, setSavingTrackingId] = useState<string | null>(null);
+
+  // Reset open folder / class context cleanly whenever effective student changes
+  useEffect(() => {
+    setSelectedFolderName('ALL');
+    setOpenedClassId(null);
+  }, [effectiveEmail]);
 
   const findTracking = (kind: 'material' | 'folder' | 'link', targetId: string) =>
     myTrackings.find((t) => t.targetKind === kind && t.targetId === targetId);
@@ -1423,28 +1429,83 @@ export const StudentPortal: React.FC<Props> = ({ activeView, onNavigate }) => {
                     </div>
                   )}
                 </div>
-                {activeFolderObj.folderDoc && (
-                  <button
-                    disabled={savingTrackingId === activeFolderObj.folderDoc.id}
-                    onClick={() => {
-                      setCompleteModalItem({
-                        targetKind: 'folder',
-                        targetId: activeFolderObj.folderDoc!.id,
-                        targetTitle: `Pasta: ${activeFolderObj.name}`,
-                        folderName: activeFolderObj.name,
-                        teacherId: activeFolderObj.folderDoc!.teacherId,
-                        existingTracking: activeFolderObj.folderTracking,
-                      });
-                      setStudentNoteInput(activeFolderObj.folderTracking?.studentNote || '');
-                    }}
-                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    {activeFolderObj.folderTracking?.status === 'completed'
-                      ? 'Pasta Finalizada (Editar Nota)'
-                      : 'Marcar Pasta como Realizada'}
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {activeFolderObj.totalItems > 0 && activeFolderObj.completed < activeFolderObj.totalItems && (
+                    <button
+                      disabled={savingTrackingId === `bulk-${activeFolderObj.name}`}
+                      onClick={async () => {
+                        setSavingTrackingId(`bulk-${activeFolderObj.name}`);
+                        try {
+                          for (const m of activeFolderObj.materials) {
+                            if (findTracking('material', m.id)?.status !== 'completed') {
+                              await recordProgress({
+                                targetKind: 'material',
+                                targetId: m.id,
+                                targetTitle: m.title,
+                                folderName: activeFolderObj.name,
+                                teacherId: m.teacherId,
+                                status: 'completed',
+                                silent: true,
+                              });
+                            }
+                          }
+                          for (const lnk of activeFolderObj.links) {
+                            if (findTracking('link', lnk.id)?.status !== 'completed') {
+                              await recordProgress({
+                                targetKind: 'link',
+                                targetId: lnk.id,
+                                targetTitle: lnk.title,
+                                folderName: activeFolderObj.name,
+                                teacherId: lnk.teacherId,
+                                status: 'completed',
+                                silent: true,
+                              });
+                            }
+                          }
+                          if (activeFolderObj.folderDoc) {
+                            await recordProgress({
+                              targetKind: 'folder',
+                              targetId: activeFolderObj.folderDoc.id,
+                              targetTitle: `Pasta: ${activeFolderObj.name}`,
+                              folderName: activeFolderObj.name,
+                              teacherId: activeFolderObj.folderDoc.teacherId,
+                              status: 'completed',
+                              silent: true,
+                            });
+                          }
+                          notify('success', `Todos os itens da pasta "${activeFolderObj.name}" foram concluídos!`);
+                        } finally {
+                          setSavingTrackingId(null);
+                        }
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <CheckCircle2 className="w-4 h-4" /> Concluir Pasta Inteira ({activeFolderObj.completed}/{activeFolderObj.totalItems})
+                    </button>
+                  )}
+                  {activeFolderObj.folderDoc && (
+                    <button
+                      disabled={savingTrackingId === activeFolderObj.folderDoc.id}
+                      onClick={() => {
+                        setCompleteModalItem({
+                          targetKind: 'folder',
+                          targetId: activeFolderObj.folderDoc!.id,
+                          targetTitle: `Pasta: ${activeFolderObj.name}`,
+                          folderName: activeFolderObj.name,
+                          teacherId: activeFolderObj.folderDoc!.teacherId,
+                          existingTracking: activeFolderObj.folderTracking,
+                        });
+                        setStudentNoteInput(activeFolderObj.folderTracking?.studentNote || '');
+                      }}
+                      className="px-3.5 py-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <MessageSquareText className="w-4 h-4" />
+                      {activeFolderObj.folderTracking?.status === 'completed'
+                        ? 'Editar Comentário da Pasta'
+                        : 'Enviar Comentário / Concluir'}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 

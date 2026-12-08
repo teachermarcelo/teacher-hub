@@ -2361,3 +2361,354 @@ export async function propagateStudentEmailAcrossResources(
 
   return updatedCount;
 }
+
+// ==================== ACCESS AUDIT & LOGISTICS HELPERS ====================
+export async function revokeStudentFromMaterial(
+  mat: MaterialRecord,
+  emailToRemove: string,
+  studentIdToRemove?: string,
+  role: UserRole = 'teacher'
+) {
+  const norm = normalizeEmail(emailToRemove);
+  const nextEmails = (mat.studentEmails || []).map(normalizeEmail).filter((e) => e && e !== norm);
+  const nextIds = studentIdToRemove
+    ? (mat.assignedStudentIds || []).filter((id) => id !== studentIdToRemove)
+    : mat.assignedStudentIds || [];
+  await updateMaterial(
+    mat.id,
+    {
+      studentEmails: nextEmails,
+      assignedStudentIds: nextIds,
+      accessLevel: nextEmails.length === 0 ? 'private' : mat.accessLevel || 'class',
+    },
+    role
+  );
+}
+
+export async function revokeStudentFromLink(
+  lnk: ResourceLink,
+  emailToRemove: string,
+  role: UserRole = 'teacher'
+) {
+  const norm = normalizeEmail(emailToRemove);
+  const nextEmails = (lnk.studentEmails || []).map(normalizeEmail).filter((e) => e && e !== norm);
+  const nextLabel =
+    nextEmails.length === 0
+      ? 'Privado (Só Professor)'
+      : lnk.targetLabel === 'Todos os alunos'
+        ? `${nextEmails.length} aluno(s) autorizado(s)`
+        : lnk.targetLabel || `${nextEmails.length} aluno(s) autorizado(s)`;
+  await updateResourceLink(
+    lnk.id,
+    {
+      studentEmails: nextEmails,
+      targetLabel: nextLabel,
+      classId: nextEmails.length === 0 ? '' : lnk.classId || '',
+      className: nextEmails.length === 0 ? '' : lnk.className || '',
+      assignedClassIds: nextEmails.length === 0 ? [] : lnk.assignedClassIds || [],
+    },
+    role
+  );
+}
+
+export async function revokeStudentFromFolderCascade(
+  payload: {
+    folderDoc?: MaterialFolderRecord | null;
+    folderMaterials: MaterialRecord[];
+    folderLinks: ResourceLink[];
+    emailToRemove: string;
+    studentIdToRemove?: string;
+  },
+  role: UserRole = 'teacher'
+): Promise<number> {
+  const norm = normalizeEmail(payload.emailToRemove);
+  if (!norm) return 0;
+  let updated = 0;
+
+  if (payload.folderDoc) {
+    const existingEmails = (payload.folderDoc.sharedStudentEmails || []).map(normalizeEmail);
+    if (existingEmails.includes(norm)) {
+      const nextEmails = existingEmails.filter((e) => e !== norm);
+      const nextIds = payload.studentIdToRemove
+        ? (payload.folderDoc.sharedStudentIds || []).filter((id) => id !== payload.studentIdToRemove)
+        : payload.folderDoc.sharedStudentIds || [];
+      await updateMaterialFolder(
+        payload.folderDoc.id,
+        {
+          sharedStudentEmails: nextEmails,
+          sharedStudentIds: nextIds,
+          sharedClassIds: nextEmails.length === 0 ? [] : payload.folderDoc.sharedClassIds || [],
+        },
+        role
+      );
+      updated++;
+    }
+  }
+
+  for (const mat of payload.folderMaterials) {
+    if ((mat.studentEmails || []).map(normalizeEmail).includes(norm)) {
+      await revokeStudentFromMaterial(mat, norm, payload.studentIdToRemove, role);
+      updated++;
+    }
+  }
+
+  for (const lnk of payload.folderLinks) {
+    if ((lnk.studentEmails || []).map(normalizeEmail).includes(norm)) {
+      await revokeStudentFromLink(lnk, norm, role);
+      updated++;
+    }
+  }
+
+  return updated;
+}
+
+export async function reassignFolderAccess(
+  teacherId: string,
+  payload: {
+    folderName: string;
+    folderDoc?: MaterialFolderRecord | null;
+    folderMaterials: MaterialRecord[];
+    folderLinks: ResourceLink[];
+    classIds: string[];
+    studentIds: string[];
+    studentEmails: string[];
+    targetLabel: string;
+  },
+  role: UserRole = 'teacher'
+) {
+  const normEmails = Array.from(new Set(payload.studentEmails.map(normalizeEmail).filter(Boolean))).slice(0, 80);
+  const classIds = Array.from(new Set(payload.classIds)).slice(0, 50);
+  const studentIds = Array.from(new Set(payload.studentIds)).slice(0, 80);
+
+  if (payload.folderDoc) {
+    await updateMaterialFolder(
+      payload.folderDoc.id,
+      {
+        sharedClassIds: classIds,
+        sharedStudentIds: studentIds,
+        sharedStudentEmails: normEmails,
+      },
+      role
+    );
+  } else if (normEmails.length > 0) {
+    await createMaterialFolder(
+      teacherId,
+      {
+        name: payload.folderName,
+        description: '',
+        color: '#7c3aed',
+        sharedClassIds: classIds,
+        sharedStudentIds: studentIds,
+        sharedStudentEmails: normEmails,
+      },
+      role
+    );
+  }
+
+  for (const mat of payload.folderMaterials) {
+    await updateMaterial(
+      mat.id,
+      {
+        assignedClassIds: classIds,
+        assignedStudentIds: studentIds,
+        studentEmails: normEmails,
+        accessLevel: normEmails.length === 0 ? 'private' : 'class',
+      },
+      role
+    );
+  }
+
+  for (const lnk of payload.folderLinks) {
+    await updateResourceLink(
+      lnk.id,
+      {
+        assignedClassIds: classIds,
+        classId: classIds[0] || '',
+        className: classIds.length > 0 ? payload.targetLabel : '',
+        targetLabel: normEmails.length === 0 ? 'Privado (Só Professor)' : payload.targetLabel,
+        studentEmails: normEmails,
+      },
+      role
+    );
+  }
+
+  await logAudit(
+    'REASSIGN_FOLDER_ACCESS',
+    'folder',
+    `Permissões da pasta "${payload.folderName}" atualizadas para ${normEmails.length} aluno(s)`,
+    payload.folderDoc?.id || payload.folderName,
+    role
+  );
+}
+
+export async function transferItemToStudent(
+  payload: {
+    kind: 'folder' | 'material' | 'link';
+    folderDoc?: MaterialFolderRecord | null;
+    folderMaterials?: MaterialRecord[];
+    folderLinks?: ResourceLink[];
+    material?: MaterialRecord | null;
+    link?: ResourceLink | null;
+    fromEmail: string;
+    toStudent: StudentRecord;
+  },
+  role: UserRole = 'teacher'
+) {
+  const normFrom = normalizeEmail(payload.fromEmail);
+  const normTo = normalizeEmail(payload.toStudent.studentEmail || payload.toStudent.email);
+  if (!normTo) return;
+
+  if (payload.kind === 'folder') {
+    if (payload.folderDoc) {
+      const nextEmails = Array.from(
+        new Set([...(payload.folderDoc.sharedStudentEmails || []).map(normalizeEmail).filter((e) => e !== normFrom), normTo])
+      ).slice(0, 80);
+      const nextIds = Array.from(new Set([...(payload.folderDoc.sharedStudentIds || []), payload.toStudent.id])).slice(0, 80);
+      await updateMaterialFolder(
+        payload.folderDoc.id,
+        { sharedStudentEmails: nextEmails, sharedStudentIds: nextIds },
+        role
+      );
+    }
+    for (const m of payload.folderMaterials || []) {
+      const nextEmails = Array.from(
+        new Set([...(m.studentEmails || []).map(normalizeEmail).filter((e) => e !== normFrom), normTo])
+      ).slice(0, 80);
+      const nextIds = Array.from(new Set([...(m.assignedStudentIds || []), payload.toStudent.id])).slice(0, 80);
+      await updateMaterial(m.id, { studentEmails: nextEmails, assignedStudentIds: nextIds, accessLevel: 'class' }, role);
+    }
+    for (const lnk of payload.folderLinks || []) {
+      const nextEmails = Array.from(
+        new Set([...(lnk.studentEmails || []).map(normalizeEmail).filter((e) => e !== normFrom), normTo])
+      ).slice(0, 80);
+      await updateResourceLink(
+        lnk.id,
+        {
+          studentEmails: nextEmails,
+          targetLabel: nextEmails.length === 1 ? `Aluno: ${payload.toStudent.fullName}` : `${nextEmails.length} aluno(s) autorizado(s)`,
+        },
+        role
+      );
+    }
+    return;
+  }
+
+  if (payload.kind === 'material' && payload.material) {
+    const nextEmails = Array.from(
+      new Set([...(payload.material.studentEmails || []).map(normalizeEmail).filter((e) => e !== normFrom), normTo])
+    ).slice(0, 80);
+    const nextIds = Array.from(new Set([...(payload.material.assignedStudentIds || []), payload.toStudent.id])).slice(0, 80);
+    await updateMaterial(
+      payload.material.id,
+      { studentEmails: nextEmails, assignedStudentIds: nextIds, accessLevel: 'class' },
+      role
+    );
+    return;
+  }
+
+  if (payload.kind === 'link' && payload.link) {
+    const nextEmails = Array.from(
+      new Set([...(payload.link.studentEmails || []).map(normalizeEmail).filter((e) => e !== normFrom), normTo])
+    ).slice(0, 80);
+    await updateResourceLink(
+      payload.link.id,
+      {
+        studentEmails: nextEmails,
+        targetLabel: nextEmails.length === 1 ? `Aluno: ${payload.toStudent.fullName}` : `${nextEmails.length} aluno(s) autorizado(s)`,
+      },
+      role
+    );
+  }
+}
+
+export async function removeStudentAccessFromClassResources(
+  classId: string,
+  studentId: string,
+  studentEmail: string,
+  otherEnrolledClassIds: string[],
+  collections: SyncableResourceCollections,
+  role: UserRole = 'teacher'
+): Promise<number> {
+  const norm = normalizeEmail(studentEmail);
+  if (!classId || !norm) return 0;
+  let updated = 0;
+
+  for (const m of collections.materials || []) {
+    if (m.deleted) continue;
+    const clsIds = m.assignedClassIds || [];
+    if (!clsIds.includes(classId)) continue;
+    const stillViaOtherClass = clsIds.some((cid) => cid !== classId && otherEnrolledClassIds.includes(cid));
+    if (stillViaOtherClass) continue;
+    if ((m.studentEmails || []).map(normalizeEmail).includes(norm)) {
+      await revokeStudentFromMaterial(m, norm, studentId, role);
+      updated++;
+    }
+  }
+
+  for (const lnk of collections.links || []) {
+    if (lnk.deleted) continue;
+    const clsIds = lnk.assignedClassIds?.length ? lnk.assignedClassIds : lnk.classId ? [lnk.classId] : [];
+    if (!clsIds.includes(classId)) continue;
+    const stillViaOtherClass = clsIds.some((cid) => cid !== classId && otherEnrolledClassIds.includes(cid));
+    if (stillViaOtherClass) continue;
+    if ((lnk.studentEmails || []).map(normalizeEmail).includes(norm)) {
+      await revokeStudentFromLink(lnk, norm, role);
+      updated++;
+    }
+  }
+
+  for (const f of collections.folders || []) {
+    if (f.deleted) continue;
+    const clsIds = f.sharedClassIds || [];
+    if (!clsIds.includes(classId)) continue;
+    const stillViaOtherClass = clsIds.some((cid) => cid !== classId && otherEnrolledClassIds.includes(cid));
+    if (stillViaOtherClass) continue;
+    const existing = (f.sharedStudentEmails || []).map(normalizeEmail);
+    if (existing.includes(norm)) {
+      await updateMaterialFolder(
+        f.id,
+        {
+          sharedStudentEmails: existing.filter((e) => e !== norm),
+          sharedStudentIds: (f.sharedStudentIds || []).filter((id) => id !== studentId),
+        },
+        role
+      );
+      updated++;
+    }
+  }
+
+  for (const les of collections.lessons || []) {
+    if (les.deleted || les.classId !== classId) continue;
+    const existing = (les.studentEmails || []).map(normalizeEmail);
+    if (existing.includes(norm)) {
+      await updateLesson(
+        les.id,
+        {
+          studentEmails: existing.filter((e) => e !== norm),
+          studentIds: (les.studentIds || []).filter((id) => id !== studentId),
+        },
+        role
+      );
+      updated++;
+    }
+  }
+
+  for (const act of collections.activities || []) {
+    if (act.deleted || act.classId !== classId) continue;
+    const existing = (act.studentEmails || []).map(normalizeEmail);
+    if (existing.includes(norm)) {
+      await updateActivity(
+        act.id,
+        {
+          studentEmails: existing.filter((e) => e !== norm),
+          studentIds: (act.studentIds || []).filter((id) => id !== studentId),
+        },
+        role
+      );
+      updated++;
+    }
+  }
+
+  return updated;
+}
+
